@@ -93,6 +93,18 @@ LOOP_WHISPER_PRESETS: dict[str, LoopedWhisperTopology] = {
         dec_num_loops=3,
         adapter_rank=16,
     ),
+    # Intact 12-layer encoder + 4->6 Damp-Gated Looped Decoder (~96.5 MB in group-64/32 asym INT4)
+    "distil-loop-small-4dec": LoopedWhisperTopology(
+        enc_prelude=12,
+        enc_loop_layers=0,
+        enc_coda=0,
+        enc_num_loops=0,
+        dec_prelude=1,
+        dec_loop_layers=2,
+        dec_coda=1,
+        dec_num_loops=2,
+        adapter_rank=16,
+    ),
     # Intact 12-layer encoder + 2->4 Damp-Gated Looped Decoder (<100 MB even with INT8 embeddings)
     "distil-loop-small-2dec": LoopedWhisperTopology(
         enc_prelude=12,
@@ -668,13 +680,156 @@ def _unpack_rowwise_int4(
     return (q.float() * scale.float().unsqueeze(-1)).to(dtype=dtype)
 
 
+def _pack_groupwise_int4(
+    weight: torch.Tensor, group_size: int = 64, asymmetric: bool = True
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, int]:
+    """Per-group INT4 packed 2 weights per uint8 byte (asymmetric [0, 15] or symmetric [-7, 7])."""
+    if group_size <= 0 or group_size % 2 != 0:
+        raise ValueError(f"group_size must be a positive even integer, got {group_size}")
+    w = weight.detach().cpu().float()
+    rows, cols = w.shape
+    pad_cols = (group_size - (cols % group_size)) % group_size
+    if pad_cols:
+        w = F.pad(w, (0, pad_cols), value=0.0)
+    n_groups = w.shape[1] // group_size
+    g = w.view(rows, n_groups, group_size)
+
+    if asymmetric:
+        w_min = g.amin(dim=-1, keepdim=True)
+        w_max = g.amax(dim=-1, keepdim=True)
+        scale = (w_max - w_min).clamp(min=1e-8) / 15.0
+        q = torch.clamp(torch.round((g - w_min) / scale), 0, 15).to(torch.int32)
+        zero: torch.Tensor | None = w_min.squeeze(-1).to(torch.float16)
+    else:
+        max_abs = g.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8)
+        scale = max_abs / 7.0
+        q = torch.clamp(torch.round(g / scale), -7, 7).to(torch.int32) + 8
+        zero = None
+
+    hi = q[:, :, 0::2]
+    lo = q[:, :, 1::2]
+    packed = ((hi << 4) | lo).to(torch.uint8).reshape(rows, -1)
+    return packed, scale.squeeze(-1).to(torch.float16), zero, cols
+
+
+def _unpack_groupwise_int4(
+    packed: torch.Tensor,
+    scale: torch.Tensor,
+    zero: torch.Tensor | None,
+    orig_cols: int,
+    group_size: int,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    rows = packed.shape[0]
+    n_groups = scale.shape[1]
+    hi = ((packed >> 4) & 0x0F).to(torch.float32)
+    lo = (packed & 0x0F).to(torch.float32)
+    q = torch.stack([hi, lo], dim=-1).reshape(rows, n_groups, group_size)
+    if zero is not None:
+        w = q * scale.float().unsqueeze(-1) + zero.float().unsqueeze(-1)
+    else:
+        w = (q - 8.0) * scale.float().unsqueeze(-1)
+    return w.reshape(rows, -1)[:, :orig_cols].to(dtype=dtype)
+
+
+def fake_quantize_rowwise_int8(weight: torch.Tensor) -> torch.Tensor:
+    """Straight-through estimator (STE) row-wise INT8 fake-quantization for QAT."""
+    w_f = weight.float()
+    max_abs = w_f.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8)
+    scale = max_abs / 127.0
+    w_q = torch.clamp(torch.round(w_f / scale), -127.0, 127.0) * scale
+    w_q = w_q.to(dtype=weight.dtype)
+    return weight + (w_q - weight).detach()
+
+
+def fake_quantize_groupwise_int4(
+    weight: torch.Tensor, group_size: int = 64, asymmetric: bool = True
+) -> torch.Tensor:
+    """Straight-through estimator (STE) group-wise INT4 fake-quantization for QAT."""
+    w_f = weight.float()
+    rows, cols = w_f.shape
+    if group_size <= 0:
+        max_abs = w_f.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8)
+        scale = max_abs / 7.0
+        w_q = torch.clamp(torch.round(w_f / scale), -7.0, 7.0) * scale
+    else:
+        pad_cols = (group_size - (cols % group_size)) % group_size
+        w_pad = F.pad(w_f, (0, pad_cols), value=0.0) if pad_cols else w_f
+        n_groups = w_pad.shape[1] // group_size
+        g = w_pad.view(rows, n_groups, group_size)
+        if asymmetric:
+            w_min = g.amin(dim=-1, keepdim=True)
+            w_max = g.amax(dim=-1, keepdim=True)
+            scale = (w_max - w_min).clamp(min=1e-8) / 15.0
+            q = torch.clamp(torch.round((g - w_min) / scale), 0.0, 15.0)
+            g_q = q * scale + w_min
+        else:
+            max_abs = g.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8)
+            scale = max_abs / 7.0
+            g_q = torch.clamp(torch.round(g / scale), -7.0, 7.0) * scale
+        w_q = g_q.reshape(rows, -1)[:, :cols]
+
+    w_q = w_q.to(dtype=weight.dtype)
+    return weight + (w_q - weight).detach()
+
+
+def qat_functional_forward(
+    model: LoopedWhisperForConditionalGeneration,
+    *,
+    input_features: torch.Tensor,
+    decoder_input_ids: torch.Tensor,
+    use_cache: bool = False,
+    linear_group_size: int = 64,
+    embed_group_size: int = 32,
+    embed_bits: int = 4,
+    asymmetric: bool = True,
+) -> Any:
+    """Run QAT forward pass using STE fake-quantized weights without mutating state_dict."""
+    ptr_to_fq: dict[int, torch.Tensor] = {}
+
+    emb_w = model.model.decoder.embed_tokens.weight
+    if embed_bits == 4:
+        ptr_to_fq[emb_w.data_ptr()] = fake_quantize_groupwise_int4(
+            emb_w, group_size=embed_group_size, asymmetric=asymmetric
+        )
+    else:
+        ptr_to_fq[emb_w.data_ptr()] = fake_quantize_rowwise_int8(emb_w)
+
+    for _, mod in model.named_modules():
+        if isinstance(mod, nn.Linear):
+            w = mod.weight
+            ptr = w.data_ptr()
+            if ptr not in ptr_to_fq:
+                ptr_to_fq[ptr] = fake_quantize_groupwise_int4(
+                    w, group_size=linear_group_size, asymmetric=asymmetric
+                )
+
+    params = {
+        name: ptr_to_fq.get(p.data_ptr(), p)
+        for name, p in model.named_parameters(remove_duplicate=False)
+    }
+    buffers = dict(model.named_buffers())
+    return torch.func.functional_call(
+        model,
+        (params, buffers),
+        kwargs={
+            "input_features": input_features,
+            "decoder_input_ids": decoder_input_ids,
+            "use_cache": use_cache,
+        },
+    )
+
+
 def save_quantized_checkpoint(
     model: LoopedWhisperForConditionalGeneration,
     out_dir: str | Path,
     bits: int = 4,
     embed_bits: int = 8,
+    group_size: int = 0,
+    embed_group_size: int = 0,
+    asymmetric: bool = True,
 ) -> Path:
-    """Save LoopedWhisper with INT8 or packed-INT4 weights (< 100 MB for whisper-small)."""
+    """Save LoopedWhisper with INT8 or packed-INT4 (rowwise or groupwise) weights."""
     if bits not in (4, 8):
         raise ValueError(f"bits must be 4 or 8, got {bits}")
     if embed_bits not in (4, 8):
@@ -703,16 +858,38 @@ def save_quantized_checkpoint(
                 tensors[f"{w_name}__q8"] = q
                 tensors[f"{w_name}__s"] = s
                 quant_meta[w_name] = {"mode": "q8"}
+            elif group_size > 0:
+                packed, s, z, cols = _pack_groupwise_int4(
+                    mod.weight, group_size=group_size, asymmetric=asymmetric
+                )
+                tensors[f"{w_name}__q4"] = packed
+                tensors[f"{w_name}__s"] = s
+                if z is not None:
+                    tensors[f"{w_name}__z"] = z
+                    quant_meta[w_name] = {"mode": "q4_ga", "cols": cols, "group_size": group_size}
+                else:
+                    quant_meta[w_name] = {"mode": "q4_gs", "cols": cols, "group_size": group_size}
             else:
                 packed, s, cols = _pack_rowwise_int4(mod.weight)
                 tensors[f"{w_name}__q4"] = packed
                 tensors[f"{w_name}__s"] = s
                 quant_meta[w_name] = {"mode": "q4", "cols": cols}
 
-    # Quantize tied embed_tokens in INT8 or packed INT4
+    # Quantize tied embed_tokens in INT8, group-wise INT4, or row-wise INT4
     emb_name = "model.decoder.embed_tokens.weight"
     handled_param_names.add(emb_name)
-    if embed_bits == 4:
+    if embed_bits == 4 and embed_group_size > 0:
+        emb_p, emb_s, emb_z, emb_cols = _pack_groupwise_int4(
+            model.model.decoder.embed_tokens.weight, group_size=embed_group_size, asymmetric=asymmetric
+        )
+        tensors[f"{emb_name}__q4"] = emb_p
+        tensors[f"{emb_name}__s"] = emb_s
+        if emb_z is not None:
+            tensors[f"{emb_name}__z"] = emb_z
+            quant_meta[emb_name] = {"mode": "q4_ga", "cols": emb_cols, "group_size": embed_group_size}
+        else:
+            quant_meta[emb_name] = {"mode": "q4_gs", "cols": emb_cols, "group_size": embed_group_size}
+    elif embed_bits == 4:
         emb_p, emb_s, emb_cols = _pack_rowwise_int4(model.model.decoder.embed_tokens.weight)
         tensors[f"{emb_name}__q4"] = emb_p
         tensors[f"{emb_name}__s"] = emb_s
@@ -768,6 +945,15 @@ def load_quantized_checkpoint(
         elif mode == "q4":
             state[key] = _unpack_rowwise_int4(
                 raw[f"{key}__q4"], raw[f"{key}__s"], orig_cols=info["cols"], dtype=dtype
+            )
+        elif mode in ("q4_ga", "q4_gs"):
+            state[key] = _unpack_groupwise_int4(
+                raw[f"{key}__q4"],
+                raw[f"{key}__s"],
+                raw.get(f"{key}__z") if mode == "q4_ga" else None,
+                orig_cols=info["cols"],
+                group_size=int(info["group_size"]),
+                dtype=dtype,
             )
 
     if qmeta.get("proj_out_tied"):

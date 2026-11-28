@@ -31,6 +31,7 @@ from voice_asr.loop_whisper import (
     LOOP_WHISPER_PRESETS,
     LoopedWhisperForConditionalGeneration,
     load_quantized_checkpoint,
+    qat_functional_forward,
     save_quantized_checkpoint,
 )
 from voice_asr.tokenizer import normalize_text
@@ -43,6 +44,102 @@ def _resample_np(arr: np.ndarray, orig_sr: int, target_sr: int = SAMPLE_RATE) ->
     new_len = max(1, int(round(arr.size * (target_sr / float(orig_sr)))))
     out = F.interpolate(t, size=new_len, mode="linear", align_corners=False)
     return out.view(-1).numpy()
+
+
+def _fetch_hf_rows(
+    source: str,
+    split: str = "train",
+    config_name: str | None = None,
+    max_samples: int = 4000,
+) -> list[dict[str, Any]]:
+    from datasets import Audio, load_dataset
+
+    ds_kw: dict[str, Any] = {"split": split, "streaming": True}
+    if config_name:
+        ds_kw["name"] = config_name
+    ds = load_dataset(source, **ds_kw)
+    if "audio" in ds.column_names:
+        # decode=False avoids torchcodec dependency issues and lets soundfile/wave decode cleanly
+        ds = ds.cast_column("audio", Audio(decode=False))
+
+    rows: list[dict[str, Any]] = []
+    text_cols = ("text", "sentence", "transcription", "transcript", "normalized_text", "verbatim")
+    for idx, item in enumerate(ds):
+        if len(rows) >= max_samples or idx >= max_samples * 3:
+            break
+        try:
+            audio_obj = item.get("audio")
+            if audio_obj is None:
+                continue
+            if isinstance(audio_obj, dict) and "array" in audio_obj:
+                arr = np.asarray(audio_obj["array"], dtype=np.float32)
+                sr = int(audio_obj.get("sampling_rate", SAMPLE_RATE))
+            elif isinstance(audio_obj, dict) and (audio_obj.get("bytes") or audio_obj.get("path")):
+                raw_bytes = audio_obj.get("bytes")
+                if raw_bytes is not None:
+                    try:
+                        import soundfile as sf  # type: ignore[import-untyped]
+
+                        data, sr = sf.read(io.BytesIO(raw_bytes), dtype="float32", always_2d=True)
+                        arr = data.mean(axis=1)
+                    except Exception:
+                        with wave.open(io.BytesIO(raw_bytes), "rb") as wf:
+                            sr = wf.getframerate()
+                            ch = wf.getnchannels()
+                            sw = wf.getsampwidth()
+                            raw_pcm = wf.readframes(wf.getnframes())
+                        if sw == 2:
+                            arr = np.frombuffer(raw_pcm, dtype=np.int16).astype(np.float32) / 32768.0
+                        else:
+                            continue
+                        if ch > 1:
+                            arr = arr.reshape(-1, ch).mean(axis=1)
+                else:
+                    arr = load_audio_16k(audio_obj["path"]).numpy()
+                    sr = SAMPLE_RATE
+            elif hasattr(audio_obj, "get_all_samples"):
+                samples = audio_obj.get_all_samples()
+                arr = samples.data.detach().cpu().float().numpy()
+                sr = int(getattr(samples, "sample_rate", SAMPLE_RATE))
+            else:
+                continue
+
+            if arr.ndim > 1:
+                arr = arr.mean(axis=0 if arr.shape[0] <= 8 and arr.shape[0] < arr.shape[-1] else -1)
+            arr = _resample_np(arr, int(sr), SAMPLE_RATE)
+            dur = len(arr) / float(SAMPLE_RATE)
+            if dur < 0.4 or dur > 29.5:
+                continue
+            txt = ""
+            for col in text_cols:
+                if col in item and item[col]:
+                    txt = str(item[col])
+                    break
+            txt = re.sub(r"<[^>]+>", " ", txt)
+            txt = normalize_text(txt)
+            if len(txt) < 2:
+                continue
+            rows.append({"array": arr, "text": txt})
+            if len(rows) % 1000 == 0:
+                print(f"[dataset] loaded {len(rows)}/{max_samples} utterances from {source}/{split}", flush=True)
+        except Exception:
+            continue
+    return rows
+
+
+def load_raw_split_samples(
+    source: str,
+    split: str = "train",
+    config_name: str | None = None,
+    max_samples: int = 500,
+    seed: int = 42,
+) -> list[dict[str, Any]]:
+    """Load up to ``max_samples`` normalized rows from a single HF split without splitting train/val."""
+    rows = _fetch_hf_rows(source=source, split=split, config_name=config_name, max_samples=max_samples)
+    if not rows:
+        raise RuntimeError(f"No valid Hinglish speech rows loaded from {source!r} split={split!r}")
+    random.Random(seed).shuffle(rows)
+    return rows
 
 
 def load_hinglish_samples(
@@ -89,83 +186,15 @@ def load_hinglish_samples(
             if val_rows:
                 return rows, val_rows
     else:
-        from datasets import Audio, load_dataset
-
-        ds_kw: dict[str, Any] = {"split": split, "streaming": True}
-        if config_name:
-            ds_kw["name"] = config_name
-        ds = load_dataset(source, **ds_kw)
-        if "audio" in ds.column_names:
-            # decode=False avoids torchcodec dependency issues and lets soundfile/wave decode cleanly
-            ds = ds.cast_column("audio", Audio(decode=False))
-
-        text_cols = ("text", "sentence", "transcription", "transcript", "normalized_text", "verbatim")
-        for idx, item in enumerate(ds):
-            if len(rows) >= max_samples or idx >= max_samples * 3:
-                break
-            try:
-                audio_obj = item.get("audio")
-                if audio_obj is None:
-                    continue
-                if isinstance(audio_obj, dict) and "array" in audio_obj:
-                    arr = np.asarray(audio_obj["array"], dtype=np.float32)
-                    sr = int(audio_obj.get("sampling_rate", SAMPLE_RATE))
-                elif isinstance(audio_obj, dict) and (audio_obj.get("bytes") or audio_obj.get("path")):
-                    raw_bytes = audio_obj.get("bytes")
-                    if raw_bytes is not None:
-                        try:
-                            import soundfile as sf  # type: ignore[import-untyped]
-
-                            data, sr = sf.read(io.BytesIO(raw_bytes), dtype="float32", always_2d=True)
-                            arr = data.mean(axis=1)
-                        except Exception:
-                            with wave.open(io.BytesIO(raw_bytes), "rb") as wf:
-                                sr = wf.getframerate()
-                                ch = wf.getnchannels()
-                                sw = wf.getsampwidth()
-                                raw_pcm = wf.readframes(wf.getnframes())
-                            if sw == 2:
-                                arr = np.frombuffer(raw_pcm, dtype=np.int16).astype(np.float32) / 32768.0
-                            else:
-                                continue
-                            if ch > 1:
-                                arr = arr.reshape(-1, ch).mean(axis=1)
-                    else:
-                        arr = load_audio_16k(audio_obj["path"]).numpy()
-                        sr = SAMPLE_RATE
-                elif hasattr(audio_obj, "get_all_samples"):
-                    samples = audio_obj.get_all_samples()
-                    arr = samples.data.detach().cpu().float().numpy()
-                    sr = int(getattr(samples, "sample_rate", SAMPLE_RATE))
-                else:
-                    continue
-
-                if arr.ndim > 1:
-                    arr = arr.mean(axis=0 if arr.shape[0] <= 8 and arr.shape[0] < arr.shape[-1] else -1)
-                arr = _resample_np(arr, int(sr), SAMPLE_RATE)
-                dur = len(arr) / float(SAMPLE_RATE)
-                if dur < 0.4 or dur > 29.5:
-                    continue
-                txt = ""
-                for col in text_cols:
-                    if col in item and item[col]:
-                        txt = str(item[col])
-                        break
-                txt = re.sub(r"<[^>]+>", " ", txt)
-                txt = normalize_text(txt)
-                if len(txt) < 2:
-                    continue
-                rows.append({"array": arr, "text": txt})
-                if len(rows) % 500 == 0:
-                    print(f"[dataset] loaded {len(rows)}/{max_samples} utterances from {source}", flush=True)
-            except Exception:
-                continue
+        rows = _fetch_hf_rows(source=source, split=split, config_name=config_name, max_samples=max_samples)
 
     if not rows:
         raise RuntimeError(f"No valid Hinglish speech rows loaded from {source!r}")
 
     rng = random.Random(seed)
     rng.shuffle(rows)
+    if val_ratio <= 0.0:
+        return rows, []
     n_val = max(1, int(round(len(rows) * val_ratio))) if len(rows) > 1 else 0
     val_rows = rows[:n_val]
     train_rows = rows[n_val:] if n_val < len(rows) else rows
@@ -191,6 +220,25 @@ def get_whisper_prompt_ids(processor: Any, language: str | None = "hi") -> list[
     return [sot, transcribe, notimestamps]
 
 
+def _apply_whisper_spec_augment(
+    mel: torch.Tensor, max_freq_masks: int = 2, max_freq_width: int = 12, max_time_masks: int = 2, max_time_width: int = 60
+) -> torch.Tensor:
+    """Apply frequency & time masking to student Whisper log-mel features `[M, T]`."""
+    out = mel.clone()
+    n_mels, n_frames = out.shape
+    fill = float(out.mean().item())
+    for _ in range(random.randint(0, max_freq_masks)):
+        w = random.randint(1, min(max_freq_width, max(1, n_mels // 4)))
+        f0 = random.randint(0, max(0, n_mels - w))
+        out[f0 : f0 + w, :] = fill
+    t_cap = min(max_time_width, max(1, n_frames // 5))
+    for _ in range(random.randint(0, max_time_masks)):
+        w = random.randint(1, t_cap)
+        t0 = random.randint(0, max(0, n_frames - w))
+        out[:, t0 : t0 + w] = fill
+    return out
+
+
 class WhisperDistillDataset(Dataset):
     """Stores clean waveform arrays + target token IDs (augments student waveforms on the fly)."""
 
@@ -200,9 +248,10 @@ class WhisperDistillDataset(Dataset):
         tokenizer: Any,
         feature_extractor: Any,
         augmentor: IndianAudioAugmentor | None = None,
-        max_target_len: int = 128,
+        max_target_len: int = 256,
         teacher_feature_extractor: Any = None,
         prompt_ids: list[int] | None = None,
+        spec_augment: bool = False,
     ) -> None:
         self.rows = rows
         self.tokenizer = tokenizer
@@ -211,6 +260,7 @@ class WhisperDistillDataset(Dataset):
         self.augmentor = augmentor
         self.max_target_len = max_target_len
         self.prompt_ids = list(prompt_ids) if prompt_ids else None
+        self.spec_augment = spec_augment
 
     def __len__(self) -> int:
         return len(self.rows)
@@ -226,6 +276,8 @@ class WhisperDistillDataset(Dataset):
         student_mel = self.feature_extractor(
             student_wav, sampling_rate=SAMPLE_RATE, return_tensors="pt"
         ).input_features.squeeze(0)
+        if self.spec_augment:
+            student_mel = _apply_whisper_spec_augment(student_mel)
         clean_mel = self.teacher_feature_extractor(
             clean_wav, sampling_rate=SAMPLE_RATE, return_tensors="pt"
         ).input_features.squeeze(0)
@@ -297,6 +349,7 @@ def compute_whisper_distill_loss(
     alpha_kd: float = 0.5,
     temperature: float = 2.0,
     enc_align_weight: float = 0.1,
+    label_smoothing: float = 0.05,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Combined CE + Teacher KL + Optional Encoder Representation Alignment."""
     vocab_size = student_logits.size(-1)
@@ -304,6 +357,7 @@ def compute_whisper_distill_loss(
         student_logits.float().reshape(-1, vocab_size),
         labels.reshape(-1),
         ignore_index=-100,
+        label_smoothing=label_smoothing,
     )
 
     loss_kl = torch.zeros((), device=student_logits.device, dtype=torch.float32)
@@ -354,8 +408,10 @@ def evaluate_loop_whisper(
     loader: DataLoader,
     tokenizer: Any,
     device: torch.device,
-    max_new_tokens: int = 64,
+    max_new_tokens: int = 224,
     prompt_ids: list[int] | None = None,
+    num_beams: int = 1,
+    no_repeat_ngram_size: int = 5,
 ) -> dict[str, Any]:
     """Evaluate Hinglish WER, CER, entity accuracy, and damp gate means."""
     model.eval()
@@ -378,6 +434,11 @@ def evaluate_loop_whisper(
     for batch in loader:
         feats = batch["student_features"].to(device=device, dtype=model.dtype)
         call_kw: dict[str, Any] = {"max_new_tokens": max_new_tokens, "forced_decoder_ids": None}
+        if no_repeat_ngram_size > 0:
+            call_kw["no_repeat_ngram_size"] = no_repeat_ngram_size
+        if num_beams > 1:
+            call_kw["num_beams"] = num_beams
+            call_kw["early_stopping"] = True
         if prompt_ids:
             call_kw["decoder_input_ids"] = (
                 torch.tensor([prompt_ids], dtype=torch.long, device=device).expand(feats.size(0), -1)
@@ -419,7 +480,19 @@ def distill_hinglish_model(
     embed_bits: int = 4,
     language: str = "hi",
     alpha_kd: float = 0.5,
+    alpha_kd_end: float | None = None,
     enc_align_weight: float = 0.1,
+    label_smoothing: float = 0.05,
+    spec_augment: bool = True,
+    num_workers: int = 4,
+    max_target_len: int = 256,
+    eval_max_new_tokens: int = 224,
+    eval_num_beams: int = 1,
+    group_size: int = 64,
+    embed_group_size: int = 32,
+    asymmetric_q4: bool = True,
+    qat_epochs: int = 0,
+    init_checkpoint: str | Path | None = None,
     device_str: str = "auto",
     use_amp: bool = False,
     augment: bool = True,
@@ -447,14 +520,18 @@ def distill_hinglish_model(
     processor.save_pretrained(out_root)
     prompt_ids = get_whisper_prompt_ids(processor, language=language)
 
-    student = LoopedWhisperForConditionalGeneration.from_pretrained_whisper(base_model, preset).to(device)
+    if init_checkpoint is not None:
+        student = LoopedWhisperForConditionalGeneration.from_pretrained(init_checkpoint).to(device)
+    else:
+        student = LoopedWhisperForConditionalGeneration.from_pretrained_whisper(base_model, preset).to(device)
     if getattr(student, "generation_config", None) is not None:
         student.generation_config.forced_decoder_ids = None
     student.config.forced_decoder_ids = None
     summary = student.summary()
     print(
         f"[student] base={base_model} preset={preset} lang={language} prompt_ids={prompt_ids} "
-        f"device={device} summary={summary}",
+        f"device={device} group_size={group_size} embed_bits={embed_bits} embed_group={embed_group_size} "
+        f"asym={asymmetric_q4} qat_epochs={qat_epochs} summary={summary}",
         flush=True,
     )
 
@@ -494,22 +571,35 @@ def distill_hinglish_model(
         processor.tokenizer,
         processor.feature_extractor,
         augmentor,
+        max_target_len=max_target_len,
         teacher_feature_extractor=teacher_fe,
         prompt_ids=prompt_ids,
+        spec_augment=spec_augment,
     )
     val_ds = WhisperDistillDataset(
         val_rows,
         processor.tokenizer,
         processor.feature_extractor,
         None,
+        max_target_len=max_target_len,
         teacher_feature_extractor=teacher_fe,
         prompt_ids=prompt_ids,
+        spec_augment=False,
     )
 
     pad_id = student.config.decoder_start_token_id or processor.tokenizer.pad_token_id
     collate_fn = lambda b: collate_whisper_distill(b, pad_token_id=int(pad_id))
-    train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True, collate_fn=collate_fn)
-    val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False, collate_fn=collate_fn)
+    effective_workers = num_workers if (device.type == "cuda" and len(train_ds) >= 64) else 0
+    loader_kw: dict[str, Any] = {
+        "batch_size": batch_size,
+        "collate_fn": collate_fn,
+        "num_workers": effective_workers,
+        "pin_memory": (device.type == "cuda"),
+    }
+    if effective_workers > 0:
+        loader_kw["persistent_workers"] = True
+    train_loader = DataLoader(train_ds, shuffle=True, **loader_kw)
+    val_loader = DataLoader(val_ds, shuffle=False, **loader_kw)
 
     enc_params = list(student.model.encoder.parameters())
     dec_params = [p for n, p in student.named_parameters() if not n.startswith("model.encoder.")]
@@ -535,13 +625,23 @@ def distill_hinglish_model(
 
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, _lr_lambda)
     amp_enabled = use_amp and device.type == "cuda"
-    scaler = torch.amp.GradScaler("cuda", enabled=amp_enabled)
+    bf16_ok = amp_enabled and torch.cuda.is_bf16_supported()
+    amp_dtype = torch.bfloat16 if bf16_ok else torch.float16
+    scaler = torch.amp.GradScaler("cuda", enabled=(amp_enabled and not bf16_ok))
 
     best_wer = float("inf")
+    best_qat_wer = float("inf")
     history: list[dict[str, Any]] = []
 
     for epoch in range(1, epochs + 1):
         enc_frozen = epoch <= freeze_encoder_epochs
+        is_qat = qat_epochs > 0 and epoch > (epochs - qat_epochs)
+        if alpha_kd_end is not None and epochs > 1:
+            frac = float(epoch - 1) / float(epochs - 1)
+            cur_alpha_kd = alpha_kd + frac * (alpha_kd_end - alpha_kd)
+        else:
+            cur_alpha_kd = alpha_kd
+
         for p in enc_params:
             p.requires_grad_(not enc_frozen)
 
@@ -554,21 +654,21 @@ def distill_hinglish_model(
         t0 = time.perf_counter()
 
         for step_idx, batch in enumerate(train_loader, start=1):
-            s_feats = batch["student_features"].to(device)
-            t_feats = batch["teacher_features"].to(device)
-            labels = batch["labels"].to(device)
-            dec_in = batch["decoder_input_ids"].to(device)
+            s_feats = batch["student_features"].to(device, non_blocking=(device.type == "cuda"))
+            t_feats = batch["teacher_features"].to(device, non_blocking=(device.type == "cuda"))
+            labels = batch["labels"].to(device, non_blocking=(device.type == "cuda"))
+            dec_in = batch["decoder_input_ids"].to(device, non_blocking=(device.type == "cuda"))
 
             t_logits = None
             t_enc = None
-            if teacher is not None:
+            if teacher is not None and (cur_alpha_kd > 0.0 or enc_align_weight > 0.0):
                 t_dec_in = (
                     torch.where(dec_in >= 50358, dec_in + 1, dec_in)
                     if (teacher.config.vocab_size == 51866 and student.config.vocab_size == 51865)
                     else dec_in
                 )
                 with torch.no_grad():
-                    with torch.amp.autocast("cuda", enabled=amp_enabled):
+                    with torch.amp.autocast("cuda", enabled=amp_enabled, dtype=amp_dtype):
                         t_out = teacher(
                             input_features=t_feats,
                             decoder_input_ids=t_dec_in,
@@ -577,12 +677,24 @@ def distill_hinglish_model(
                         t_logits = t_out.logits
                         t_enc = t_out.encoder_last_hidden_state
 
-            with torch.amp.autocast("cuda", enabled=amp_enabled):
-                s_out = student(
-                    input_features=s_feats,
-                    decoder_input_ids=dec_in,
-                    use_cache=False,
-                )
+            with torch.amp.autocast("cuda", enabled=amp_enabled, dtype=amp_dtype):
+                if is_qat:
+                    s_out = qat_functional_forward(
+                        student,
+                        input_features=s_feats,
+                        decoder_input_ids=dec_in,
+                        use_cache=False,
+                        linear_group_size=group_size,
+                        embed_group_size=embed_group_size,
+                        embed_bits=embed_bits,
+                        asymmetric=asymmetric_q4,
+                    )
+                else:
+                    s_out = student(
+                        input_features=s_feats,
+                        decoder_input_ids=dec_in,
+                        use_cache=False,
+                    )
                 loss, loss_parts = compute_whisper_distill_loss(
                     student_logits=s_out.logits,
                     labels=labels,
@@ -590,8 +702,9 @@ def distill_hinglish_model(
                     student_enc=s_out.encoder_last_hidden_state,
                     teacher_enc=t_enc,
                     enc_proj=enc_proj,
-                    alpha_kd=alpha_kd,
+                    alpha_kd=cur_alpha_kd,
                     enc_align_weight=enc_align_weight,
+                    label_smoothing=label_smoothing,
                 )
                 scaled_loss = loss / float(max(1, grad_accum))
 
@@ -609,21 +722,34 @@ def distill_hinglish_model(
 
             if step_idx % 20 == 0 or step_idx == len(train_loader):
                 print(
-                    f"[epoch {epoch:02d} step {step_idx}/{len(train_loader)} enc_frozen={enc_frozen}] "
-                    f"loss={float(loss.item()):.4f} ce={loss_parts['loss_ce']:.4f} "
-                    f"kl={loss_parts['loss_kl']:.4f}",
+                    f"[epoch {epoch:02d} step {step_idx}/{len(train_loader)} enc_frozen={enc_frozen} "
+                    f"qat={is_qat} alpha_kd={cur_alpha_kd:.2f}] loss={float(loss.item()):.4f} "
+                    f"ce={loss_parts['loss_ce']:.4f} kl={loss_parts['loss_kl']:.4f}",
                     flush=True,
                 )
 
         avg_loss = epoch_loss / float(max(1, n_batches))
         val_metrics = evaluate_loop_whisper(
-            student, val_loader, processor.tokenizer, device, prompt_ids=prompt_ids
+            student,
+            val_loader,
+            processor.tokenizer,
+            device,
+            max_new_tokens=eval_max_new_tokens,
+            prompt_ids=prompt_ids,
+            num_beams=eval_num_beams,
         )
         dt = time.perf_counter() - t0
-        row = {"epoch": epoch, "train_loss": round(avg_loss, 4), "elapsed_s": round(dt, 2), **val_metrics}
+        row = {
+            "epoch": epoch,
+            "qat": is_qat,
+            "alpha_kd": round(cur_alpha_kd, 4),
+            "train_loss": round(avg_loss, 4),
+            "elapsed_s": round(dt, 2),
+            **val_metrics,
+        }
         history.append(row)
         print(
-            f"[epoch {epoch:02d}/{epochs:02d}] loss={avg_loss:.4f} "
+            f"[epoch {epoch:02d}/{epochs:02d} qat={is_qat}] loss={avg_loss:.4f} "
             f"val_wer={val_metrics['val_wer']:.3f} val_cer={val_metrics['val_cer']:.3f} "
             f"ent={val_metrics['entity_acc']:.3f} dec_gates={val_metrics['dec_gates']} ({dt:.1f}s)",
             flush=True,
@@ -631,7 +757,7 @@ def distill_hinglish_model(
         for s_idx, s in enumerate(val_metrics["samples"][:2]):
             print(f"  sample[{s_idx}] ref={s['ref']!r} | hyp={s['hyp']!r}", flush=True)
 
-        if val_metrics["val_wer"] <= best_wer:
+        if not is_qat and val_metrics["val_wer"] <= best_wer:
             best_wer = val_metrics["val_wer"]
             best_dir = out_root / "best_fp16"
             best_dir.mkdir(parents=True, exist_ok=True)
@@ -639,7 +765,15 @@ def distill_hinglish_model(
             student.to(device=device, dtype=torch.float32)
             processor.save_pretrained(best_dir)
             q8_path = save_quantized_checkpoint(student, out_root, bits=8, embed_bits=8)
-            q4_path = save_quantized_checkpoint(student, out_root, bits=4, embed_bits=embed_bits)
+            q4_path = save_quantized_checkpoint(
+                student,
+                out_root,
+                bits=4,
+                embed_bits=embed_bits,
+                group_size=group_size,
+                embed_group_size=embed_group_size,
+                asymmetric=asymmetric_q4,
+            )
             sizes = {
                 "q8_mb": round(q8_path.stat().st_size / (1024 * 1024), 3),
                 "q4_mb": round(q4_path.stat().st_size / (1024 * 1024), 3),
@@ -649,23 +783,83 @@ def distill_hinglish_model(
                 encoding="utf-8",
             )
             print(f"[saved_drive] epoch={epoch} best_wer={best_wer:.3f} sizes={sizes}", flush=True)
+        elif is_qat:
+            if val_metrics["val_wer"] <= best_qat_wer:
+                best_qat_wer = val_metrics["val_wer"]
+                qat_dir = out_root / "best_qat_fp16"
+                qat_dir.mkdir(parents=True, exist_ok=True)
+                student.to(torch.float16).save_pretrained(qat_dir)
+                student.to(device=device, dtype=torch.float32)
+                processor.save_pretrained(qat_dir)
+                print(f"[saved_qat] epoch={epoch} best_qat_fp16_wer={best_qat_wer:.3f}", flush=True)
 
-    # Reload best_fp16 if saved, quantize final/best checkpoint, and evaluate Q4
-    best_dir = out_root / "best_fp16"
-    if best_dir.exists():
-        best_model = LoopedWhisperForConditionalGeneration.from_pretrained(best_dir)
-        q8_path = save_quantized_checkpoint(best_model, out_root, bits=8, embed_bits=8)
-        q4_path = save_quantized_checkpoint(best_model, out_root, bits=4, embed_bits=embed_bits)
-    else:
-        q8_path = save_quantized_checkpoint(student, out_root, bits=8, embed_bits=8)
-        q4_path = save_quantized_checkpoint(student, out_root, bits=4, embed_bits=embed_bits)
-    processor.save_pretrained(out_root)
-
+    # Pack best FP16 and (if present) best QAT FP16 -> pick whichever gives lower reloaded Q4 val_wer
     q_dtype = torch.float16 if device.type == "cuda" else torch.float32
-    q4_model = load_quantized_checkpoint(out_root, bits=4, dtype=q_dtype, device=device)
-    q4_eval = evaluate_loop_whisper(
-        q4_model, val_loader, processor.tokenizer, device, prompt_ids=prompt_ids
-    )
+    candidate_dirs = [d for d in (out_root / "best_fp16", out_root / "best_qat_fp16") if d.exists()]
+    if not candidate_dirs:
+        q8_path = save_quantized_checkpoint(student, out_root, bits=8, embed_bits=8)
+        q4_path = save_quantized_checkpoint(
+            student,
+            out_root,
+            bits=4,
+            embed_bits=embed_bits,
+            group_size=group_size,
+            embed_group_size=embed_group_size,
+            asymmetric=asymmetric_q4,
+        )
+        processor.save_pretrained(out_root)
+        q4_model = load_quantized_checkpoint(out_root, bits=4, dtype=q_dtype, device=device)
+        q4_eval = evaluate_loop_whisper(
+            q4_model,
+            val_loader,
+            processor.tokenizer,
+            device,
+            max_new_tokens=eval_max_new_tokens,
+            prompt_ids=prompt_ids,
+            num_beams=eval_num_beams,
+        )
+    else:
+        best_q4_eval: dict[str, Any] | None = None
+        best_q4_src: Path | None = None
+        for cand_dir in candidate_dirs:
+            cand_model = LoopedWhisperForConditionalGeneration.from_pretrained(cand_dir)
+            save_quantized_checkpoint(
+                cand_model,
+                out_root,
+                bits=4,
+                embed_bits=embed_bits,
+                group_size=group_size,
+                embed_group_size=embed_group_size,
+                asymmetric=asymmetric_q4,
+            )
+            q4_m = load_quantized_checkpoint(out_root, bits=4, dtype=q_dtype, device=device)
+            ev = evaluate_loop_whisper(
+                q4_m,
+                val_loader,
+                processor.tokenizer,
+                device,
+                max_new_tokens=eval_max_new_tokens,
+                prompt_ids=prompt_ids,
+                num_beams=eval_num_beams,
+            )
+            print(f"[quant_candidate] src={cand_dir.name} q4_val_wer={ev['val_wer']:.4f}", flush=True)
+            if best_q4_eval is None or ev["val_wer"] < best_q4_eval["val_wer"]:
+                best_q4_eval = ev
+                best_q4_src = cand_dir
+        assert best_q4_eval is not None and best_q4_src is not None
+        winner_model = LoopedWhisperForConditionalGeneration.from_pretrained(best_q4_src)
+        q8_path = save_quantized_checkpoint(winner_model, out_root, bits=8, embed_bits=8)
+        q4_path = save_quantized_checkpoint(
+            winner_model,
+            out_root,
+            bits=4,
+            embed_bits=embed_bits,
+            group_size=group_size,
+            embed_group_size=embed_group_size,
+            asymmetric=asymmetric_q4,
+        )
+        q4_eval = best_q4_eval
+        processor.save_pretrained(out_root)
 
     sizes = {
         "q8_mb": round(q8_path.stat().st_size / (1024 * 1024), 3),
