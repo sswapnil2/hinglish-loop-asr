@@ -1,0 +1,30 @@
+[project]
+name = "hinglish-loop-asr"
+version = "0.1.0"
+description = "Offline <100 MB Hinglish Speech-to-Text via Pruned & Looped Whisper distillation and SC-Loop-Conformer"
+readme = "README.md"
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    "torch>=2.5.0",
+    "transformers>=4.46.0",
+    "datasets>=3.0.0",
+    "accelerate>=1.0.0",
+    "safetensors>=0.4.5",
+    "huggingface-hub>=0.26.0",
+    "numpy>=1.26.0",
+    "onnxruntime>=1.19.0",
+    "soundfile>=0.12.0",
+    "librosa>=0.10.0",
+    "pytest>=8.3.0",
+]
+
+[project.optional-dependencies]
+onnx = [
+    "onnx>=1.16.0",
+    "onnxscript>=0.1.0",
+    "sentencepiece>=0.2.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["voice_asr"]
+pythonpath = ["."]
