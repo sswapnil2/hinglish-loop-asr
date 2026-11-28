@@ -11,11 +11,13 @@ import torch.nn.functional as F
 from transformers import WhisperConfig, WhisperForConditionalGeneration
 
 from voice_asr.distill_hinglish import (
+    WhisperDistillDataset,
     collate_whisper_distill,
     compute_whisper_distill_loss,
     distill_hinglish_model,
     run_smoke_distill,
 )
+from voice_asr.experiment_iter3_roman import is_valid_romanized_hinglish
 from voice_asr.loop_whisper import (
     LoopedWhisperForConditionalGeneration,
     LoopedWhisperTopology,
@@ -342,3 +344,39 @@ def test_qat_functional_forward_gradients_and_pipeline(tmp_path: Path) -> None:
     aug_mel = _apply_whisper_spec_augment(torch.randn(80, 100))
     assert aug_mel.shape == (80, 100) and torch.isfinite(aug_mel).all()
     _ = WhisperProcessor, distill_hinglish_model
+
+
+def test_romanized_filter_and_silence_empty_target_collation() -> None:
+    import numpy as np
+
+    assert is_valid_romanized_hinglish("yeh meeting kaise karein", 3.0) is True
+    assert is_valid_romanized_hinglish("hello my name is swapnil", 2.5) is True
+    assert is_valid_romanized_hinglish("a", 2.0) is False
+    assert is_valid_romanized_hinglish("yeh मीटिंग kaise karein", 3.0) is False
+    assert is_valid_romanized_hinglish("go to next go to next go to next", 4.0) is False
+    assert is_valid_romanized_hinglish("a " * 60, 1.5) is False
+
+    class _DummyFE:
+        def __call__(self, wav, sampling_rate=16000, return_tensors="pt"):
+            class _Out:
+                input_features = torch.zeros(1, 80, 100)
+
+            return _Out()
+
+    class _DummyTok:
+        eos_token_id = 50257
+
+        def __call__(self, text, add_special_tokens=False, truncation=True, max_length=128):
+            raise AssertionError("Empty silence text should not invoke tokenizer")
+
+    prompt = [50258, 50259, 50359, 50363]
+    ds = WhisperDistillDataset(
+        [{"array": np.zeros(16000, dtype=np.float32), "text": ""}],
+        tokenizer=_DummyTok(),
+        feature_extractor=_DummyFE(),
+        prompt_ids=prompt,
+    )
+    item = ds[0]
+    coll = collate_whisper_distill([item], pad_token_id=50258)
+    assert coll["decoder_input_ids"][0, :4].tolist() == [50258, 50259, 50359, 50363]
+    assert coll["labels"][0].tolist() == [-100, -100, -100, 50257, -100]

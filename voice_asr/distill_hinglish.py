@@ -51,6 +51,7 @@ def _fetch_hf_rows(
     split: str = "train",
     config_name: str | None = None,
     max_samples: int = 4000,
+    allow_empty_text: bool = False,
 ) -> list[dict[str, Any]]:
     from datasets import Audio, load_dataset
 
@@ -63,7 +64,15 @@ def _fetch_hf_rows(
         ds = ds.cast_column("audio", Audio(decode=False))
 
     rows: list[dict[str, Any]] = []
-    text_cols = ("text", "sentence", "transcription", "transcript", "normalized_text", "verbatim")
+    text_cols = (
+        "transcription_normalised",
+        "text",
+        "sentence",
+        "transcription",
+        "transcript",
+        "normalized_text",
+        "verbatim",
+    )
     for idx, item in enumerate(ds):
         if len(rows) >= max_samples or idx >= max_samples * 3:
             break
@@ -117,7 +126,7 @@ def _fetch_hf_rows(
                     break
             txt = re.sub(r"<[^>]+>", " ", txt)
             txt = normalize_text(txt)
-            if len(txt) < 2:
+            if not allow_empty_text and len(txt) < 2:
                 continue
             rows.append({"array": arr, "text": txt})
             if len(rows) % 1000 == 0:
@@ -133,9 +142,16 @@ def load_raw_split_samples(
     config_name: str | None = None,
     max_samples: int = 500,
     seed: int = 42,
+    allow_empty_text: bool = False,
 ) -> list[dict[str, Any]]:
     """Load up to ``max_samples`` normalized rows from a single HF split without splitting train/val."""
-    rows = _fetch_hf_rows(source=source, split=split, config_name=config_name, max_samples=max_samples)
+    rows = _fetch_hf_rows(
+        source=source,
+        split=split,
+        config_name=config_name,
+        max_samples=max_samples,
+        allow_empty_text=allow_empty_text,
+    )
     if not rows:
         raise RuntimeError(f"No valid Hinglish speech rows loaded from {source!r} split={split!r}")
     random.Random(seed).shuffle(rows)
@@ -284,12 +300,17 @@ class WhisperDistillDataset(Dataset):
 
         if self.prompt_ids:
             max_txt = max(8, self.max_target_len - len(self.prompt_ids) - 1)
-            text_ids = self.tokenizer(
-                row["text"],
-                add_special_tokens=False,
-                truncation=True,
-                max_length=max_txt,
-            ).input_ids
+            raw_txt = str(row.get("text", "")).strip()
+            text_ids = (
+                []
+                if not raw_txt
+                else self.tokenizer(
+                    raw_txt,
+                    add_special_tokens=False,
+                    truncation=True,
+                    max_length=max_txt,
+                ).input_ids
+            )
             eos_id = getattr(self.tokenizer, "eos_token_id", None)
             tok_ids = list(self.prompt_ids) + list(text_ids) + ([int(eos_id)] if eos_id is not None else [])
         else:
