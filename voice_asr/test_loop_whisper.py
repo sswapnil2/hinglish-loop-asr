@@ -15,9 +15,11 @@ from voice_asr.distill_hinglish import (
     collate_whisper_distill,
     compute_whisper_distill_loss,
     distill_hinglish_model,
+    evaluate_loop_whisper,
     run_smoke_distill,
 )
 from voice_asr.experiment_iter3_roman import _load_resume_state, is_valid_romanized_hinglish
+from voice_asr.experiment_iter4_scale import filter_leakage_free_rows, generate_silence_noise_negatives
 from voice_asr.loop_whisper import (
     LoopedWhisperForConditionalGeneration,
     LoopedWhisperTopology,
@@ -420,3 +422,48 @@ def test_iter3_resume_state_helper(tmp_path: Path) -> None:
     loss.backward()
     opt.step()
     assert all(torch.isfinite(p).all() for p in reloaded.parameters())
+
+
+def test_iter4_zero_leakage_and_silence_helpers() -> None:
+    rows = [
+        {"text": "Hello  World!", "uid": "1"},
+        {"text": "unique sentence here", "uid": "2"},
+        {"text": "OKAY THAT MAKES SENSE", "uid": "3"},
+    ]
+    excluded = {"hello world!", "okay that makes sense"}
+    kept = filter_leakage_free_rows(rows, excluded)
+    assert [r["uid"] for r in kept] == ["2"]
+
+    negs = generate_silence_noise_negatives(n_clips=6, seed=7)
+    assert len(negs) == 6
+    assert all(r["text"] == "" and r["array"].ndim == 1 and len(r["array"]) >= 16000 for r in negs)
+
+    # Verify evaluate_loop_whisper(..., allow_empty_eos=True) clears begin_suppress_tokens
+    parent = WhisperForConditionalGeneration(_tiny_whisper_config()).eval()
+    parent.generation_config.begin_suppress_tokens = [2, 10]
+    student = LoopedWhisperForConditionalGeneration.from_pretrained_whisper(parent, "tiny-smoke").eval()
+    student.generation_config.begin_suppress_tokens = [2, 10]
+
+    class _DummyTok:
+        eos_token_id = 2
+
+        def batch_decode(self, ids, skip_special_tokens=True):
+            return ["" for _ in range(len(ids))]
+
+    batch = [
+        {
+            "student_features": torch.zeros(1, 80, 100),
+            "texts": [""],
+        }
+    ]
+    res = evaluate_loop_whisper(
+        student,
+        batch,  # type: ignore[arg-type]
+        _DummyTok(),
+        torch.device("cpu"),
+        max_new_tokens=4,
+        prompt_ids=[1],
+        allow_empty_eos=True,
+    )
+    assert student.generation_config.begin_suppress_tokens == []
+    assert res["val_wer"] == 0.0

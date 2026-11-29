@@ -93,6 +93,7 @@ def _eval_roman_model_on_splits(
     model.eval()
     if getattr(model, "generation_config", None) is not None:
         model.generation_config.forced_decoder_ids = None
+        model.generation_config.begin_suppress_tokens = []
     if getattr(model, "config", None) is not None:
         model.config.forced_decoder_ids = None
 
@@ -121,6 +122,7 @@ def _eval_roman_model_on_splits(
             call_kw: dict[str, Any] = {
                 "max_new_tokens": max_new_tokens,
                 "forced_decoder_ids": None,
+                "begin_suppress_tokens": [],
                 "decoder_input_ids": (
                     torch.tensor([prompt_ids], dtype=torch.long, device=device).expand(feats.size(0), -1)
                 ),

@@ -433,11 +433,14 @@ def evaluate_loop_whisper(
     prompt_ids: list[int] | None = None,
     num_beams: int = 1,
     no_repeat_ngram_size: int = 5,
+    allow_empty_eos: bool = True,
 ) -> dict[str, Any]:
     """Evaluate Hinglish WER, CER, entity accuracy, and damp gate means."""
     model.eval()
     if getattr(model, "generation_config", None) is not None:
         model.generation_config.forced_decoder_ids = None
+        if allow_empty_eos:
+            model.generation_config.begin_suppress_tokens = []
     if getattr(model, "config", None) is not None:
         model.config.forced_decoder_ids = None
 
@@ -455,6 +458,8 @@ def evaluate_loop_whisper(
     for batch in loader:
         feats = batch["student_features"].to(device=device, dtype=model.dtype)
         call_kw: dict[str, Any] = {"max_new_tokens": max_new_tokens, "forced_decoder_ids": None}
+        if allow_empty_eos:
+            call_kw["begin_suppress_tokens"] = []
         if no_repeat_ngram_size > 0:
             call_kw["no_repeat_ngram_size"] = no_repeat_ngram_size
         if num_beams > 1:
@@ -552,7 +557,9 @@ def distill_hinglish_model(
         )
     if getattr(student, "generation_config", None) is not None:
         student.generation_config.forced_decoder_ids = None
+        student.generation_config.begin_suppress_tokens = []
     student.config.forced_decoder_ids = None
+    student.config.begin_suppress_tokens = []
     summary = student.summary()
     print(
         f"[student] base={base_model} preset={preset} lang={language} prompt_ids={prompt_ids} "
@@ -657,6 +664,7 @@ def distill_hinglish_model(
 
     best_wer = float(initial_best_wer)
     best_qat_wer = float("inf")
+    qat_epoch_dirs: list[Path] = []
     history: list[dict[str, Any]] = []
 
     for epoch in range(1, epochs + 1):
@@ -810,6 +818,12 @@ def distill_hinglish_model(
             )
             print(f"[saved_drive] epoch={epoch} best_wer={best_wer:.3f} sizes={sizes}", flush=True)
         elif is_qat:
+            ep_dir = out_root / f"qat_ep_{epoch}"
+            ep_dir.mkdir(parents=True, exist_ok=True)
+            student.to(torch.float16).save_pretrained(ep_dir)
+            student.to(device=device, dtype=torch.float32)
+            processor.save_pretrained(ep_dir)
+            qat_epoch_dirs.append(ep_dir)
             if val_metrics["val_wer"] <= best_qat_wer:
                 best_qat_wer = val_metrics["val_wer"]
                 qat_dir = out_root / "best_qat_fp16"
@@ -819,9 +833,38 @@ def distill_hinglish_model(
                 processor.save_pretrained(qat_dir)
                 print(f"[saved_qat] epoch={epoch} best_qat_fp16_wer={best_qat_wer:.3f}", flush=True)
 
-    # Pack best FP16 and (if present) best QAT FP16 -> pick whichever gives lower reloaded Q4 val_wer
+    # Build 50/50 weight-averaged QAT model soup over the last 2 QAT epochs when available
+    if len(qat_epoch_dirs) >= 2:
+        import shutil
+
+        soup_dir = out_root / "qat_soup_fp16"
+        soup_dir.mkdir(parents=True, exist_ok=True)
+        m1 = LoopedWhisperForConditionalGeneration.from_pretrained(qat_epoch_dirs[-2]).cpu()
+        m2 = LoopedWhisperForConditionalGeneration.from_pretrained(qat_epoch_dirs[-1]).cpu()
+        sd1 = m1.state_dict()
+        sd2 = m2.state_dict()
+        avg_sd = {
+            k: (0.5 * (sd1[k].float() + sd2[k].float()) if sd1[k].is_floating_point() else sd1[k])
+            for k in sd1
+        }
+        m1.load_state_dict(avg_sd, strict=True)
+        m1.tie_weights()
+        m1.to(torch.float16).save_pretrained(soup_dir)
+        processor.save_pretrained(soup_dir)
+        del m1, m2, sd1, sd2, avg_sd
+        for ep_dir in qat_epoch_dirs:
+            shutil.rmtree(ep_dir, ignore_errors=True)
+        print(f"[qat_soup] averaged last 2 QAT epochs into {soup_dir.name}", flush=True)
+    elif len(qat_epoch_dirs) == 1:
+        import shutil
+
+        shutil.rmtree(qat_epoch_dirs[0], ignore_errors=True)
+
+    # Pack best FP16, best QAT FP16, and QAT soup -> pick whichever gives lower reloaded Q4 val_wer
     q_dtype = torch.float16 if device.type == "cuda" else torch.float32
-    candidate_dirs = [d for d in (out_root / "best_fp16", out_root / "best_qat_fp16") if d.exists()]
+    candidate_dirs = [
+        d for d in (out_root / "best_fp16", out_root / "best_qat_fp16", out_root / "qat_soup_fp16") if d.exists()
+    ]
     if not candidate_dirs:
         q8_path = save_quantized_checkpoint(student, out_root, bits=8, embed_bits=8)
         q4_path = save_quantized_checkpoint(
