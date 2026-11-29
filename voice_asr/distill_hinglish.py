@@ -514,6 +514,7 @@ def distill_hinglish_model(
     asymmetric_q4: bool = True,
     qat_epochs: int = 0,
     init_checkpoint: str | Path | None = None,
+    initial_best_wer: float = float("inf"),
     device_str: str = "auto",
     use_amp: bool = False,
     augment: bool = True,
@@ -650,7 +651,7 @@ def distill_hinglish_model(
     amp_dtype = torch.bfloat16 if bf16_ok else torch.float16
     scaler = torch.amp.GradScaler("cuda", enabled=(amp_enabled and not bf16_ok))
 
-    best_wer = float("inf")
+    best_wer = float(initial_best_wer)
     best_qat_wer = float("inf")
     history: list[dict[str, Any]] = []
 

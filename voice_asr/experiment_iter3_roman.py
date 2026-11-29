@@ -266,6 +266,38 @@ def _tag_rows(rows: list[dict[str, Any]], prefix: str) -> list[dict[str, Any]]:
     return [{"array": r["array"], "text": r["text"], "uid": f"{prefix}_{i}"} for i, r in enumerate(rows)]
 
 
+def _load_resume_state(
+    out_root: Path, student_dir: Path
+) -> tuple[list[dict[str, Any]] | None, Path | None, float]:
+    """Load saved Stage 0 baselines and Stage 1 best_fp16/best_wer when resuming."""
+    baselines: list[dict[str, Any]] | None = None
+    b_path = out_root / "stage0_roman_baselines.json"
+    if b_path.exists():
+        try:
+            raw_b = json.loads(b_path.read_text(encoding="utf-8")).get("baselines")
+            if isinstance(raw_b, list) and raw_b:
+                baselines = raw_b
+        except Exception:
+            baselines = None
+
+    init_ckpt = student_dir / "best_fp16"
+    if not init_ckpt.exists():
+        init_ckpt = None
+
+    prior_best_wer = float("inf")
+    m_path = student_dir / "metrics.json"
+    if m_path.exists():
+        try:
+            hist = json.loads(m_path.read_text(encoding="utf-8")).get("history") or []
+            wers = [float(h["val_wer"]) for h in hist if isinstance(h, dict) and "val_wer" in h]
+            if wers:
+                prior_best_wer = min(wers)
+        except Exception:
+            prior_best_wer = float("inf")
+
+    return baselines, init_ckpt, prior_best_wer
+
+
 def run_iter3_roman_suite(
     out_dir: str | Path = "/content/drive/MyDrive/hinglish_experiments_v3",
     iter2_summary: str | Path = "/content/drive/MyDrive/hinglish_experiments_v2/ITER2_SUMMARY.json",
@@ -278,6 +310,10 @@ def run_iter3_roman_suite(
     batch_size: int = 16,
     grad_accum: int = 2,
     num_workers: int = 4,
+    resume: bool = False,
+    lr: float | None = None,
+    alpha_kd: float | None = None,
+    freeze_encoder_epochs: int | None = None,
     device_str: str = "auto",
     seed: int = 42,
 ) -> Path:
@@ -406,42 +442,6 @@ def run_iter3_roman_suite(
         flush=True,
     )
 
-    # -----------------------------------------------------------------------
-    # Stage 0: Romanized Hinglish + Indian English Baselines (lang=en, no initial_prompt)
-    # -----------------------------------------------------------------------
-    print("\n=== Stage 0: Benchmarking Romanized Hinglish & Indian English Baselines ===", flush=True)
-    baselines: list[dict[str, Any]] = []
-    for m_id in (BASE_WHISPER_SMALL_ID, COMPETITOR_SWIFT_ID, TEACHER_APEX_ID):
-        try:
-            rec = _eval_hf_roman_baseline(m_id, eval_splits, device, batch_size=batch_size, max_new_tokens=160)
-            baselines.append(rec)
-            print(
-                f"[baseline] {m_id} ({rec['params_m']}M) | "
-                f"nptel_en={rec['eval_nptel_en']['val_wer']:.3f} noisy_en={rec['eval_noisy_en']['val_wer']:.3f} "
-                f"noisy_hi={rec['eval_noisy_hinglish']['val_wer']:.3f} mucs={rec['eval_mucs']['val_wer']:.3f} "
-                f"indic={rec['eval_indicvoices']['val_wer']:.3f} "
-                f"silence_halluc={rec['eval_silence_negatives']['silence_hallucination_pct']}%",
-                flush=True,
-            )
-        except Exception as exc:
-            print(f"[warn] Baseline {m_id} failed: {exc}", flush=True)
-            baselines.append({"model_id": m_id, "error": str(exc)})
-
-    (out_root / "stage0_roman_baselines.json").write_text(
-        json.dumps(
-            {
-                "pseudo_stats": {"indic": st_indic, "mucs": st_mucs, "addyo": st_addyo},
-                "baselines": baselines,
-            },
-            indent=2,
-            ensure_ascii=False,
-        ),
-        encoding="utf-8",
-    )
-
-    # -----------------------------------------------------------------------
-    # Stage 1: Distill < 100 MB Romanized Hinglish + Indian English Student
-    # -----------------------------------------------------------------------
     if chosen_preset == "distil-loop-small-2dec":
         q_cfg = {"embed_bits": 8, "group_size": 64, "embed_group_size": 0, "asymmetric_q4": False}
     else:
@@ -450,7 +450,61 @@ def run_iter3_roman_suite(
     student_dir = out_root / f"student_{chosen_preset}_roman_qat"
     combined_val = eval_nptel_en[:80] + eval_noisy_hinglish[:80]
 
-    print(f"\n=== Stage 1: Training {chosen_preset} (q_cfg={q_cfg}, val={len(combined_val)}) ===", flush=True)
+    cached_baselines, init_ckpt, prior_best_wer = (
+        _load_resume_state(out_root, student_dir) if resume else (None, None, float("inf"))
+    )
+
+    # -----------------------------------------------------------------------
+    # Stage 0: Romanized Hinglish + Indian English Baselines (lang=en, no initial_prompt)
+    # -----------------------------------------------------------------------
+    if cached_baselines is not None:
+        baselines = cached_baselines
+        print(f"\n=== Stage 0: Reused {len(baselines)} Baselines from stage0_roman_baselines.json ===", flush=True)
+    else:
+        print("\n=== Stage 0: Benchmarking Romanized Hinglish & Indian English Baselines ===", flush=True)
+        baselines = []
+        for m_id in (BASE_WHISPER_SMALL_ID, COMPETITOR_SWIFT_ID, TEACHER_APEX_ID):
+            try:
+                rec = _eval_hf_roman_baseline(m_id, eval_splits, device, batch_size=batch_size, max_new_tokens=160)
+                baselines.append(rec)
+                print(
+                    f"[baseline] {m_id} ({rec['params_m']}M) | "
+                    f"nptel_en={rec['eval_nptel_en']['val_wer']:.3f} noisy_en={rec['eval_noisy_en']['val_wer']:.3f} "
+                    f"noisy_hi={rec['eval_noisy_hinglish']['val_wer']:.3f} mucs={rec['eval_mucs']['val_wer']:.3f} "
+                    f"indic={rec['eval_indicvoices']['val_wer']:.3f} "
+                    f"silence_halluc={rec['eval_silence_negatives']['silence_hallucination_pct']}%",
+                    flush=True,
+                )
+            except Exception as exc:
+                print(f"[warn] Baseline {m_id} failed: {exc}", flush=True)
+                baselines.append({"model_id": m_id, "error": str(exc)})
+
+        (out_root / "stage0_roman_baselines.json").write_text(
+            json.dumps(
+                {
+                    "pseudo_stats": {"indic": st_indic, "mucs": st_mucs, "addyo": st_addyo},
+                    "baselines": baselines,
+                },
+                indent=2,
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+
+    # -----------------------------------------------------------------------
+    # Stage 1: Distill < 100 MB Romanized Hinglish + Indian English Student
+    # -----------------------------------------------------------------------
+    resuming_ckpt = init_ckpt is not None
+    eff_lr = (1.5e-4 if resuming_ckpt else 2.5e-4) if lr is None else lr
+    eff_alpha_kd = (0.33 if resuming_ckpt else 0.45) if alpha_kd is None else alpha_kd
+    eff_freeze = (0 if resuming_ckpt else 1) if freeze_encoder_epochs is None else freeze_encoder_epochs
+
+    print(
+        f"\n=== Stage 1: Training {chosen_preset} (resume={resuming_ckpt}, init_ckpt={init_ckpt}, "
+        f"prior_best_wer={prior_best_wer}, epochs={epochs}, qat_epochs={qat_epochs}, "
+        f"lr={eff_lr}, alpha_kd={eff_alpha_kd}->0.15, freeze_enc={eff_freeze}, q_cfg={q_cfg}, val={len(combined_val)}) ===",
+        flush=True,
+    )
     distill_hinglish_model(
         base_model=BASE_WHISPER_SMALL_ID,
         teacher_model=TEACHER_APEX_ID,
@@ -460,12 +514,12 @@ def run_iter3_roman_suite(
         epochs=epochs,
         batch_size=batch_size,
         grad_accum=grad_accum,
-        lr=2.5e-4,
+        lr=eff_lr,
         enc_lr_mult=0.25,
-        freeze_encoder_epochs=1,
+        freeze_encoder_epochs=eff_freeze,
         embed_bits=q_cfg["embed_bits"],
         language="en",
-        alpha_kd=0.45,
+        alpha_kd=eff_alpha_kd,
         alpha_kd_end=0.15,
         enc_align_weight=0.1,
         label_smoothing=0.05,
@@ -478,6 +532,8 @@ def run_iter3_roman_suite(
         embed_group_size=q_cfg["embed_group_size"],
         asymmetric_q4=q_cfg["asymmetric_q4"],
         qat_epochs=qat_epochs,
+        init_checkpoint=init_ckpt,
+        initial_best_wer=prior_best_wer,
         device_str=device_str,
         use_amp=(device.type == "cuda"),
         augment=True,
@@ -568,6 +624,10 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--grad-accum", type=int, default=2)
     parser.add_argument("--num-workers", type=int, default=4)
+    parser.add_argument("--resume", action="store_true", help="Reuse stage0 baselines and resume Stage 1 from best_fp16")
+    parser.add_argument("--lr", type=float, default=None)
+    parser.add_argument("--alpha-kd", type=float, default=None)
+    parser.add_argument("--freeze-encoder-epochs", type=int, default=None)
     parser.add_argument("--device", default="auto")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args(argv)
@@ -583,6 +643,10 @@ def main(argv: Sequence[str] | None = None) -> None:
         batch_size=args.batch_size,
         grad_accum=args.grad_accum,
         num_workers=args.num_workers,
+        resume=args.resume,
+        lr=args.lr,
+        alpha_kd=args.alpha_kd,
+        freeze_encoder_epochs=args.freeze_encoder_epochs,
         device_str=args.device,
         seed=args.seed,
     )

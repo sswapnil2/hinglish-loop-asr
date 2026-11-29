@@ -17,7 +17,7 @@ from voice_asr.distill_hinglish import (
     distill_hinglish_model,
     run_smoke_distill,
 )
-from voice_asr.experiment_iter3_roman import is_valid_romanized_hinglish
+from voice_asr.experiment_iter3_roman import _load_resume_state, is_valid_romanized_hinglish
 from voice_asr.loop_whisper import (
     LoopedWhisperForConditionalGeneration,
     LoopedWhisperTopology,
@@ -380,3 +380,26 @@ def test_romanized_filter_and_silence_empty_target_collation() -> None:
     coll = collate_whisper_distill([item], pad_token_id=50258)
     assert coll["decoder_input_ids"][0, :4].tolist() == [50258, 50259, 50359, 50363]
     assert coll["labels"][0].tolist() == [-100, -100, -100, 50257, -100]
+
+
+def test_iter3_resume_state_helper(tmp_path: Path) -> None:
+    out_root = tmp_path / "exp3"
+    student_dir = out_root / "student_distil-loop-small-4dec_roman_qat"
+    student_dir.mkdir(parents=True)
+
+    # Empty state returns (None, None, inf)
+    b, ckpt, best_wer = _load_resume_state(out_root, student_dir)
+    assert b is None and ckpt is None and best_wer == float("inf")
+
+    (out_root / "stage0_roman_baselines.json").write_text(
+        json.dumps({"baselines": [{"model_id": "openai/whisper-small"}]}), encoding="utf-8"
+    )
+    (student_dir / "best_fp16").mkdir()
+    (student_dir / "metrics.json").write_text(
+        json.dumps({"history": [{"epoch": 1, "val_wer": 0.333}, {"epoch": 2, "val_wer": 0.308}]}),
+        encoding="utf-8",
+    )
+    b2, ckpt2, best_wer2 = _load_resume_state(out_root, student_dir)
+    assert b2 == [{"model_id": "openai/whisper-small"}]
+    assert ckpt2 == student_dir / "best_fp16"
+    assert abs(best_wer2 - 0.308) < 1e-6
