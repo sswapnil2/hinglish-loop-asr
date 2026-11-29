@@ -543,9 +543,13 @@ def distill_hinglish_model(
     prompt_ids = get_whisper_prompt_ids(processor, language=language)
 
     if init_checkpoint is not None:
-        student = LoopedWhisperForConditionalGeneration.from_pretrained(init_checkpoint).to(device)
+        student = LoopedWhisperForConditionalGeneration.from_pretrained(init_checkpoint).to(
+            device=device, dtype=torch.float32
+        )
     else:
-        student = LoopedWhisperForConditionalGeneration.from_pretrained_whisper(base_model, preset).to(device)
+        student = LoopedWhisperForConditionalGeneration.from_pretrained_whisper(base_model, preset).to(
+            device=device, dtype=torch.float32
+        )
     if getattr(student, "generation_config", None) is not None:
         student.generation_config.forced_decoder_ids = None
     student.config.forced_decoder_ids = None

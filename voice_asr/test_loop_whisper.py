@@ -403,3 +403,20 @@ def test_iter3_resume_state_helper(tmp_path: Path) -> None:
     assert b2 == [{"model_id": "openai/whisper-small"}]
     assert ckpt2 == student_dir / "best_fp16"
     assert abs(best_wer2 - 0.308) < 1e-6
+
+    # Regression: reloading fp16 checkpoint with explicit float32 keeps finite master weights after AdamW step
+    parent = WhisperForConditionalGeneration(_tiny_whisper_config())
+    student_fp16 = LoopedWhisperForConditionalGeneration.from_pretrained_whisper(parent, "tiny-smoke")
+    fp16_dir = tmp_path / "fp16_save"
+    student_fp16.to(torch.float16).save_pretrained(fp16_dir)
+    reloaded = LoopedWhisperForConditionalGeneration.from_pretrained(fp16_dir).to(dtype=torch.float32)
+    assert all(p.dtype == torch.float32 for p in reloaded.parameters())
+    opt = torch.optim.AdamW(reloaded.parameters(), lr=1.5e-4, eps=1e-8)
+    loss = reloaded(
+        input_features=torch.randn(1, 80, 100),
+        decoder_input_ids=torch.tensor([[1, 5, 9]], dtype=torch.long),
+        use_cache=False,
+    ).logits.sum()
+    loss.backward()
+    opt.step()
+    assert all(torch.isfinite(p).all() for p in reloaded.parameters())
