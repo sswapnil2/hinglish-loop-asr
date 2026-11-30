@@ -12,14 +12,22 @@ from transformers import WhisperConfig, WhisperForConditionalGeneration
 
 from voice_asr.distill_hinglish import (
     WhisperDistillDataset,
+    build_prompt_vocab_pool,
     collate_whisper_distill,
     compute_whisper_distill_loss,
     distill_hinglish_model,
     evaluate_loop_whisper,
+    is_artifact_text,
     run_smoke_distill,
+    sample_prompt_hint,
 )
 from voice_asr.experiment_iter3_roman import _load_resume_state, is_valid_romanized_hinglish
 from voice_asr.experiment_iter4_scale import filter_leakage_free_rows, generate_silence_noise_negatives
+from voice_asr.experiment_iter5_prod import (
+    GENERAL_INDIAN_NAMES,
+    GENERAL_WORKPLACE_TERMS,
+    evaluate_prompt_conditioning,
+)
 from voice_asr.loop_whisper import (
     LoopedWhisperForConditionalGeneration,
     LoopedWhisperTopology,
@@ -467,3 +475,189 @@ def test_iter4_zero_leakage_and_silence_helpers() -> None:
     )
     assert student.generation_config.begin_suppress_tokens == []
     assert res["val_wer"] == 0.0
+
+
+def test_artifact_text_and_nan_filtering() -> None:
+    for bad in ("nan", "NaN", " NAN ", "null", "none", "N/A", "na", None, float("nan")):
+        assert is_artifact_text(bad) is True
+    for bad_str in ("nan", "NaN", "null", "none", "n/a", ""):
+        assert is_valid_romanized_hinglish(bad_str, 3.0) is False
+    assert is_artifact_text("ek kaam karte hain") is False
+    assert is_valid_romanized_hinglish("ek kaam karte hain", 3.0) is True
+
+
+def test_prompt_conditioned_dataset_and_masking() -> None:
+    import random
+    import numpy as np
+
+    class _FE:
+        def __call__(self, wav, sampling_rate=16000, return_tensors="pt"):
+            class _Out:
+                input_features = torch.zeros(1, 80, 100)
+            return _Out()
+
+    class _Tok:
+        eos_token_id = 50257
+
+        def __call__(self, text, add_special_tokens=False, truncation=True, max_length=128):
+            class _Out:
+                pass
+            o = _Out()
+            # Deterministic distinct token IDs so prompt tokens (900..909) vs text tokens (100..119) are obvious
+            base = 900 if "," in text else 100
+            n = max(1, min(max_length, len(text.split())))
+            o.input_ids = [base + i for i in range(n)]
+            return o
+
+    base_prompt = [50258, 50259, 50359, 50363]
+    pool = ["Swapnil", "Aditya", "BBPS", "Razorpay", "Kubernetes", "Postgres"]
+    ds = WhisperDistillDataset(
+        [
+            {"array": np.zeros(16000, dtype=np.float32), "text": "Swapnil deployed BBPS today", "kd_source": "primary"},
+            {"array": np.zeros(16000, dtype=np.float32), "text": "", "kd_source": "none"},
+        ],
+        tokenizer=_Tok(),
+        feature_extractor=_FE(),
+        prompt_ids=base_prompt,
+        prompt_cond_prob=1.0,
+        prompt_vocab_pool=pool,
+        prev_token_id=50361,
+    )
+    random.seed(123)
+    speech_item = ds[0]
+    sil_item = ds[1]
+    assert int(speech_item["labels"][0].item()) == 50361  # <|startofprev|>
+    assert int(sil_item["labels"][0].item()) == 50361
+    # Prompt prefix contains [PREV, ...hint_ids..., 50258, 50259, 50359, 50363]
+    sot_idx_speech = speech_item["labels"].tolist().index(50258)
+    assert speech_item["prompt_len"] == sot_idx_speech + 4
+    assert speech_item["labels"][sot_idx_speech : sot_idx_speech + 4].tolist() == base_prompt
+
+    coll = collate_whisper_distill([speech_item, sil_item], pad_token_id=50258)
+    assert coll["kd_sources"] == ["primary", "none"]
+    # All prompt tokens masked as -100; first unmasked target for speech is token 100, for silence is EOS 50257
+    sp_p = speech_item["prompt_len"]
+    si_p = sil_item["prompt_len"]
+    assert all(x == -100 for x in coll["labels"][0, : sp_p - 1].tolist())
+    assert coll["labels"][0, sp_p - 1].item() == 100
+    assert all(x == -100 for x in coll["labels"][1, : si_p - 1].tolist())
+    assert coll["labels"][1, si_p - 1].item() == 50257
+
+
+def test_gated_kd_loss_and_dual_teacher_weights() -> None:
+    torch.manual_seed(0)
+    s_logits = torch.randn(2, 5, 128, requires_grad=True)
+    t_logits = torch.randn(2, 5, 128)
+    s_enc = torch.randn(2, 10, 64, requires_grad=True)
+    t_enc = torch.randn(2, 10, 64)
+    labels = torch.tensor([[-100, -100, 12, 31, 2], [-100, -100, 19, 2, -100]], dtype=torch.long)
+
+    # All-1 weights must match unweighted compute_whisper_distill_loss
+    loss_ref, parts_ref = compute_whisper_distill_loss(
+        s_logits, labels, teacher_logits=t_logits, student_enc=s_enc, teacher_enc=t_enc, alpha_kd=0.4, enc_align_weight=0.1
+    )
+    loss_ones, parts_ones = compute_whisper_distill_loss(
+        s_logits,
+        labels,
+        teacher_logits=t_logits,
+        student_enc=s_enc,
+        teacher_enc=t_enc,
+        alpha_kd=0.4,
+        enc_align_weight=0.1,
+        sample_kd_weights=torch.tensor([1.0, 1.0]),
+    )
+    assert torch.isclose(loss_ref, loss_ones, atol=1e-5)
+    assert abs(parts_ref["loss_kl"] - parts_ones["loss_kl"]) < 1e-5
+
+    # All-0 weights reduce strictly to pure CE
+    loss_ce_only, parts_zero = compute_whisper_distill_loss(
+        s_logits,
+        labels,
+        teacher_logits=t_logits,
+        student_enc=s_enc,
+        teacher_enc=t_enc,
+        alpha_kd=0.4,
+        enc_align_weight=0.1,
+        sample_kd_weights=torch.tensor([0.0, 0.0]),
+    )
+    assert parts_zero["loss_kl"] == 0.0 and parts_zero["loss_enc"] == 0.0
+    assert abs(float(loss_ce_only.item()) - parts_zero["loss_ce"]) < 1e-5
+
+    # Mixed [1.0, 0.0] produces finite gradients
+    loss_mixed, parts_mixed = compute_whisper_distill_loss(
+        s_logits,
+        labels,
+        teacher_logits=t_logits,
+        student_enc=s_enc,
+        teacher_enc=t_enc,
+        alpha_kd=0.4,
+        enc_align_weight=0.1,
+        sample_kd_weights=torch.tensor([1.0, 0.0]),
+    )
+    assert torch.isfinite(loss_mixed) and parts_mixed["loss_kl"] > 0.0
+    loss_mixed.backward()
+    assert s_logits.grad is not None and torch.isfinite(s_logits.grad).all()
+    assert s_enc.grad is not None and torch.isfinite(s_enc.grad).all()
+
+
+def test_prompted_eval_slices_prefix_and_iter5_helpers() -> None:
+    import random
+    import numpy as np
+
+    pool = build_prompt_vocab_pool(
+        [{"text": "Siddharth checked Razorpay webhook timeout"}],
+        extra_terms=list(GENERAL_INDIAN_NAMES[:10]) + list(GENERAL_WORKPLACE_TERMS[:10]),
+    )
+    assert "Razorpay" in pool and "Siddharth" in pool
+    rng = random.Random(7)
+    dist_hint = sample_prompt_hint("Siddharth checked Razorpay", pool, rng, positive_prob=0.0)
+    assert dist_hint and "siddharth" not in dist_hint.lower() and "razorpay" not in dist_hint.lower()
+    sil_hint = sample_prompt_hint("", pool, rng, positive_prob=0.9)
+    assert sil_hint  # distractors still sampled for silence robustness test
+
+    # Verify evaluate_prompt_conditioning slices gen_ids[:, pref_len:] so prompt words NEVER leak into output
+    parent = WhisperForConditionalGeneration(_tiny_whisper_config()).eval()
+    student = LoopedWhisperForConditionalGeneration.from_pretrained_whisper(parent, "tiny-smoke").eval()
+
+    class _DummyFE:
+        def __call__(self, arrays, sampling_rate=16000, return_tensors="pt"):
+            class _Out:
+                input_features = torch.zeros(len(arrays), 80, 100)
+            return _Out()
+
+    class _DummyTok:
+        def convert_tokens_to_ids(self, tok: str):
+            return {"<|startofprev|>": 5}[tok] if tok == "<|startofprev|>" else 0
+
+        def __call__(self, text, add_special_tokens=False, truncation=True, max_length=32):
+            class _Out:
+                input_ids = [15, 16, 17]  # distinct prompt hint tokens
+            return _Out()
+
+        def batch_decode(self, seqs, skip_special_tokens=True):
+            # Fail loudly if prefix tokens (5, 15, 16, 17, 1, 3, 4) were NOT sliced off before batch_decode!
+            for seq in seqs:
+                seq_list = seq.tolist()
+                assert not any(t in seq_list for t in (5, 15, 16, 17)), f"Prefix leaked into batch_decode: {seq_list}"
+            return ["decoded" for _ in seqs]
+
+    class _DummyProc:
+        feature_extractor = _DummyFE()
+        tokenizer = _DummyTok()
+
+    res = evaluate_prompt_conditioning(
+        student,
+        _DummyProc(),  # type: ignore[arg-type]
+        prompt_ids=[1, 3, 4],
+        eval_splits={
+            "eval_noisy_en": [{"array": np.zeros(16000, dtype=np.float32), "text": "Siddharth tested Razorpay"}],
+            "eval_noisy_hinglish": [{"array": np.zeros(16000, dtype=np.float32), "text": "Meenakshi deployed Kubernetes"}],
+            "eval_silence_negatives": [{"array": np.zeros(16000, dtype=np.float32), "text": ""}],
+        },
+        vocab_pool=pool,
+        device=torch.device("cpu"),
+        max_new_tokens=3,
+        num_beams=1,
+    )
+    assert "eval_noisy_en" in res and "prompt_with_targets" in res["eval_noisy_en"]
+    assert "eval_silence_negatives" in res and "prompted_silence_halluc_pct" in res["eval_silence_negatives"]

@@ -18,6 +18,7 @@ from transformers import WhisperForConditionalGeneration, WhisperProcessor
 
 from voice_asr.distill import cer, entity_accuracy, wer
 from voice_asr.distill_hinglish import (
+    INVALID_TEXT_LITERALS,
     WhisperDistillDataset,
     _resolve_device,
     collate_whisper_distill,
@@ -36,9 +37,9 @@ BASE_WHISPER_SMALL_ID = "openai/whisper-small"
 
 
 def is_valid_romanized_hinglish(text: str, duration_s: float) -> bool:
-    """Reject empty, Devanagari-leaking, looping, or runaway Romanized pseudo-labels."""
+    """Reject empty, literal-null/nan, Devanagari-leaking, looping, or runaway Romanized pseudo-labels."""
     s = str(text or "").strip()
-    if len(s) < 2:
+    if len(s) < 2 or s.lower() in INVALID_TEXT_LITERALS:
         return False
     if _DEVANAGARI_RE.search(s):
         return False

@@ -37,6 +37,28 @@ from voice_asr.loop_whisper import (
 from voice_asr.tokenizer import normalize_text
 
 
+_STOPWORDS = frozenset({
+    "that", "this", "with", "from", "have", "will", "what", "when", "where", "which", "your",
+    "they", "them", "then", "there", "these", "those", "were", "been", "being", "about",
+    "would", "could", "should", "into", "just", "like", "more", "some", "very", "also",
+    "only", "than", "such", "here", "make", "made", "know", "take", "well",
+    "hain", "nahin", "nahi", "karna", "karte", "raha", "rahe", "rahi", "mera", "meri",
+    "mere", "mujhe", "uska", "uski", "iske", "liye", "wala", "wale", "wali", "kyonki",
+    "lekin", "matlab", "accha", "achchha", "theek", "thik", "bahut", "hota", "hoti", "hote",
+})
+
+INVALID_TEXT_LITERALS = frozenset({"nan", "none", "null", "n/a", "na"})
+
+
+def is_artifact_text(val: Any) -> bool:
+    """Return True if a raw dataset value is null, NaN, or a stringified null literal."""
+    if val is None:
+        return True
+    if isinstance(val, float) and math.isnan(val):
+        return True
+    return str(val).strip().lower() in INVALID_TEXT_LITERALS
+
+
 def _resample_np(arr: np.ndarray, orig_sr: int, target_sr: int = SAMPLE_RATE) -> np.ndarray:
     if orig_sr == target_sr or arr.size == 0:
         return arr.astype(np.float32)
@@ -121,12 +143,12 @@ def _fetch_hf_rows(
                 continue
             txt = ""
             for col in text_cols:
-                if col in item and item[col]:
+                if col in item and not is_artifact_text(item[col]) and str(item[col]).strip():
                     txt = str(item[col])
                     break
             txt = re.sub(r"<[^>]+>", " ", txt)
             txt = normalize_text(txt)
-            if not allow_empty_text and len(txt) < 2:
+            if not allow_empty_text and (len(txt) < 2 or txt.lower() in INVALID_TEXT_LITERALS):
                 continue
             rows.append({"array": arr, "text": txt})
             if len(rows) % 1000 == 0:
@@ -182,7 +204,7 @@ def load_hinglish_samples(
                 ap = manifest.parent / ap
             wav = load_audio_16k(ap).numpy()
             dur = len(wav) / float(SAMPLE_RATE)
-            if 0.4 <= dur <= 29.5 and str(r.get("text", "")).strip():
+            if 0.4 <= dur <= 29.5 and not is_artifact_text(r.get("text")) and str(r.get("text", "")).strip():
                 rows.append({"array": wav, "text": normalize_text(r["text"])})
             if len(rows) >= max_samples:
                 break
@@ -197,7 +219,7 @@ def load_hinglish_samples(
                 if not ap.is_absolute():
                     ap = val_manifest.parent / ap
                 wav = load_audio_16k(ap).numpy()
-                if str(r.get("text", "")).strip():
+                if not is_artifact_text(r.get("text")) and str(r.get("text", "")).strip():
                     val_rows.append({"array": wav, "text": normalize_text(r["text"])})
             if val_rows:
                 return rows, val_rows
@@ -236,6 +258,99 @@ def get_whisper_prompt_ids(processor: Any, language: str | None = "hi") -> list[
     return [sot, transcribe, notimestamps]
 
 
+def get_prev_token_id(processor: Any) -> int | None:
+    """Return Whisper `<|startofprev|>` token ID when present in tokenizer."""
+    tok = processor.tokenizer
+    prev_id = tok.convert_tokens_to_ids("<|startofprev|>")
+    if prev_id is None or prev_id == getattr(tok, "unk_token_id", None):
+        return None
+    return int(prev_id)
+
+
+def _extract_content_words(text: str) -> list[str]:
+    words: list[str] = []
+    seen: set[str] = set()
+    for raw_w in re.findall(r"[A-Za-z0-9][A-Za-z0-9'.-]{2,}", text or ""):
+        w = raw_w.strip("'.-")
+        wl = w.lower()
+        if len(w) < 4 or wl in _STOPWORDS or wl in INVALID_TEXT_LITERALS or wl in seen:
+            continue
+        seen.add(wl)
+        words.append(w)
+    return words
+
+
+def build_prompt_vocab_pool(
+    rows: Sequence[dict[str, Any]],
+    extra_terms: Sequence[str] = (),
+    max_pool: int = 8000,
+) -> list[str]:
+    """Build a deduplicated pool of Latin content words & workplace terms for prompt hints."""
+    pool: list[str] = []
+    seen: set[str] = set()
+    for term in extra_terms:
+        t = str(term or "").strip()
+        tl = t.lower()
+        if len(t) >= 2 and tl not in INVALID_TEXT_LITERALS and tl not in seen:
+            seen.add(tl)
+            pool.append(t)
+    for row in rows:
+        for w in _extract_content_words(str(row.get("text", ""))):
+            wl = w.lower()
+            if wl not in seen:
+                seen.add(wl)
+                pool.append(w)
+                if len(pool) >= max_pool:
+                    return pool
+    return pool[:max_pool]
+
+
+def sample_prompt_hint(
+    raw_txt: str,
+    vocab_pool: Sequence[str],
+    rng: random.Random,
+    positive_prob: float = 0.75,
+) -> str:
+    """Sample a mixed target+distractor (or distractor-only) comma-separated Whisper prompt hint."""
+    if not vocab_pool:
+        return ""
+    content_words = _extract_content_words(raw_txt)
+    txt_lower = (raw_txt or "").lower()
+
+    chosen: list[str] = []
+    chosen_lower: set[str] = set()
+    if raw_txt.strip() and content_words and rng.random() < positive_prob:
+        # Prefer longer / less generic words as target hints, keeping capitalization if present.
+        ranked = sorted(content_words, key=lambda w: (-len(w), w.lower()))[: max(4, len(content_words) // 2)]
+        k_pos = min(len(ranked), rng.randint(1, min(3, len(ranked))))
+        for w in rng.sample(ranked, k=k_pos):
+            chosen.append(w)
+            chosen_lower.add(w.lower())
+        k_dist = rng.randint(3, 6)
+    else:
+        k_dist = rng.randint(4, 8)
+
+    pool_n = len(vocab_pool)
+    attempts = 0
+    while len([c for c in chosen if c.lower() not in content_words_set(raw_txt)]) < k_dist and attempts < k_dist * 6:
+        attempts += 1
+        cand = vocab_pool[rng.randrange(pool_n)]
+        cl = cand.lower()
+        if cl in chosen_lower or (txt_lower and cl in txt_lower):
+            continue
+        chosen.append(cand)
+        chosen_lower.add(cl)
+
+    if not chosen:
+        return ""
+    rng.shuffle(chosen)
+    return ", ".join(chosen)
+
+
+def content_words_set(raw_txt: str) -> set[str]:
+    return {w.lower() for w in _extract_content_words(raw_txt)}
+
+
 def _apply_whisper_spec_augment(
     mel: torch.Tensor, max_freq_masks: int = 2, max_freq_width: int = 12, max_time_masks: int = 2, max_time_width: int = 60
 ) -> torch.Tensor:
@@ -268,6 +383,10 @@ class WhisperDistillDataset(Dataset):
         teacher_feature_extractor: Any = None,
         prompt_ids: list[int] | None = None,
         spec_augment: bool = False,
+        prompt_cond_prob: float = 0.0,
+        prompt_vocab_pool: Sequence[str] | None = None,
+        prev_token_id: int | None = None,
+        prompt_max_tokens: int = 32,
     ) -> None:
         self.rows = rows
         self.tokenizer = tokenizer
@@ -277,6 +396,10 @@ class WhisperDistillDataset(Dataset):
         self.max_target_len = max_target_len
         self.prompt_ids = list(prompt_ids) if prompt_ids else None
         self.spec_augment = spec_augment
+        self.prompt_cond_prob = float(prompt_cond_prob)
+        self.prompt_vocab_pool = list(prompt_vocab_pool) if prompt_vocab_pool else []
+        self.prev_token_id = int(prev_token_id) if prev_token_id is not None else None
+        self.prompt_max_tokens = int(prompt_max_tokens)
 
     def __len__(self) -> int:
         return len(self.rows)
@@ -298,9 +421,27 @@ class WhisperDistillDataset(Dataset):
             clean_wav, sampling_rate=SAMPLE_RATE, return_tensors="pt"
         ).input_features.squeeze(0)
 
+        kd_source = str(row.get("kd_source", "primary"))
         if self.prompt_ids:
-            max_txt = max(8, self.max_target_len - len(self.prompt_ids) - 1)
+            prefix_ids = list(self.prompt_ids)
             raw_txt = str(row.get("text", "")).strip()
+            if (
+                self.prompt_cond_prob > 0.0
+                and self.prev_token_id is not None
+                and self.prompt_vocab_pool
+                and random.random() < self.prompt_cond_prob
+            ):
+                hint_str = sample_prompt_hint(raw_txt, self.prompt_vocab_pool, random)
+                if hint_str:
+                    hint_ids = self.tokenizer(
+                        hint_str,
+                        add_special_tokens=False,
+                        truncation=True,
+                        max_length=self.prompt_max_tokens,
+                    ).input_ids
+                    if hint_ids:
+                        prefix_ids = [self.prev_token_id] + list(hint_ids) + prefix_ids
+            max_txt = max(8, self.max_target_len - len(prefix_ids) - 1)
             text_ids = (
                 []
                 if not raw_txt
@@ -312,19 +453,22 @@ class WhisperDistillDataset(Dataset):
                 ).input_ids
             )
             eos_id = getattr(self.tokenizer, "eos_token_id", None)
-            tok_ids = list(self.prompt_ids) + list(text_ids) + ([int(eos_id)] if eos_id is not None else [])
+            tok_ids = prefix_ids + list(text_ids) + ([int(eos_id)] if eos_id is not None else [])
+            prompt_len = len(prefix_ids)
         else:
             tok_ids = self.tokenizer(
                 row["text"],
                 truncation=True,
                 max_length=self.max_target_len,
             ).input_ids
+            prompt_len = 1
 
         return {
             "student_features": student_mel,
             "teacher_features": clean_mel,
             "labels": torch.tensor(tok_ids, dtype=torch.long),
-            "prompt_len": len(self.prompt_ids) if self.prompt_ids else 1,
+            "prompt_len": prompt_len,
+            "kd_source": kd_source,
             "text": row["text"],
         }
 
@@ -356,8 +500,54 @@ def collate_whisper_distill(batch: list[dict[str, Any]], pad_token_id: int) -> d
         "teacher_features": teacher_feats,
         "labels": labels,
         "decoder_input_ids": dec_in,
+        "kd_sources": [str(b.get("kd_source", "primary")) for b in batch],
         "texts": [b["text"] for b in batch],
     }
+
+
+def _compute_kl_and_enc_loss(
+    student_logits: torch.Tensor,
+    labels: torch.Tensor,
+    teacher_logits: torch.Tensor | None = None,
+    student_enc: torch.Tensor | None = None,
+    teacher_enc: torch.Tensor | None = None,
+    enc_proj: nn.Module | None = None,
+    temperature: float = 2.0,
+    enc_align_weight: float = 0.1,
+    sample_weights: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute optionally sample-weighted token KL divergence and encoder alignment loss."""
+    loss_kl = torch.zeros((), device=student_logits.device, dtype=torch.float32)
+    if teacher_logits is not None:
+        s_v = student_logits.size(-1)
+        t_v = teacher_logits.size(-1)
+        v_kl = 50258 if (s_v != t_v and min(s_v, t_v) >= 50258) else min(s_v, t_v)
+        valid_mask = ((labels != -100) & (labels < v_kl)).float()
+        if sample_weights is not None:
+            valid_mask = valid_mask * sample_weights.unsqueeze(1)
+        denom = valid_mask.sum()
+        if float(denom.item()) > 0.0:
+            s_log_p = F.log_softmax(student_logits[..., :v_kl].float() / temperature, dim=-1)
+            t_prob = F.softmax(teacher_logits[..., :v_kl].detach().float() / temperature, dim=-1)
+            kl_tok = F.kl_div(s_log_p, t_prob, reduction="none").sum(dim=-1)
+            loss_kl = ((kl_tok * valid_mask).sum() / denom.clamp(min=1.0)) * (temperature ** 2)
+
+    loss_enc = torch.zeros((), device=student_logits.device, dtype=torch.float32)
+    if student_enc is not None and teacher_enc is not None and enc_align_weight > 0.0:
+        s_enc = enc_proj(student_enc.float()) if enc_proj is not None else student_enc.float()
+        t_enc = teacher_enc.detach().float()
+        if sample_weights is not None:
+            w_sum = sample_weights.sum()
+            if float(w_sum.item()) > 0.0:
+                cos_per = (1.0 - F.cosine_similarity(s_enc, t_enc, dim=-1)).mean(dim=-1)
+                mse_per = ((s_enc - t_enc) ** 2).mean(dim=(-1, -2))
+                loss_enc = (0.5 * (cos_per + 0.1 * mse_per) * sample_weights).sum() / w_sum.clamp(min=1.0)
+        else:
+            cos_loss = (1.0 - F.cosine_similarity(s_enc, t_enc, dim=-1)).mean()
+            mse_loss = F.mse_loss(s_enc, t_enc)
+            loss_enc = 0.5 * (cos_loss + 0.1 * mse_loss)
+
+    return loss_kl, loss_enc
 
 
 def compute_whisper_distill_loss(
@@ -371,6 +561,7 @@ def compute_whisper_distill_loss(
     temperature: float = 2.0,
     enc_align_weight: float = 0.1,
     label_smoothing: float = 0.05,
+    sample_kd_weights: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Combined CE + Teacher KL + Optional Encoder Representation Alignment."""
     vocab_size = student_logits.size(-1)
@@ -381,30 +572,29 @@ def compute_whisper_distill_loss(
         label_smoothing=label_smoothing,
     )
 
-    loss_kl = torch.zeros((), device=student_logits.device, dtype=torch.float32)
-    if teacher_logits is not None and alpha_kd > 0.0:
-        s_v = student_logits.size(-1)
-        t_v = teacher_logits.size(-1)
-        v_kl = 50258 if (s_v != t_v and min(s_v, t_v) >= 50258) else min(s_v, t_v)
-        valid_mask = ((labels != -100) & (labels < v_kl)).float()
-        denom = valid_mask.sum().clamp(min=1.0)
-        s_log_p = F.log_softmax(student_logits[..., :v_kl].float() / temperature, dim=-1)
-        t_prob = F.softmax(teacher_logits[..., :v_kl].detach().float() / temperature, dim=-1)
-        kl_tok = F.kl_div(s_log_p, t_prob, reduction="none").sum(dim=-1)
-        loss_kl = ((kl_tok * valid_mask).sum() / denom) * (temperature ** 2)
+    w: torch.Tensor | None = None
+    active_frac = 1.0
+    if sample_kd_weights is not None:
+        w = sample_kd_weights.to(device=student_logits.device, dtype=torch.float32).clamp(0.0, 1.0)
+        active_frac = float(w.mean().item())
 
-    loss_enc = torch.zeros((), device=student_logits.device, dtype=torch.float32)
-    if student_enc is not None and teacher_enc is not None and enc_align_weight > 0.0:
-        s_enc = enc_proj(student_enc.float()) if enc_proj is not None else student_enc.float()
-        t_enc = teacher_enc.detach().float()
-        cos_loss = (1.0 - F.cosine_similarity(s_enc, t_enc, dim=-1)).mean()
-        mse_loss = F.mse_loss(s_enc, t_enc)
-        loss_enc = 0.5 * (cos_loss + 0.1 * mse_loss)
+    loss_kl, loss_enc = _compute_kl_and_enc_loss(
+        student_logits=student_logits,
+        labels=labels,
+        teacher_logits=teacher_logits if alpha_kd > 0.0 else None,
+        student_enc=student_enc,
+        teacher_enc=teacher_enc,
+        enc_proj=enc_proj,
+        temperature=temperature,
+        enc_align_weight=enc_align_weight,
+        sample_weights=w,
+    )
 
     if teacher_logits is None:
-        total = loss_ce + enc_align_weight * loss_enc
+        total = loss_ce + (enc_align_weight * active_frac) * loss_enc
     else:
-        total = (1.0 - alpha_kd) * loss_ce + alpha_kd * loss_kl + enc_align_weight * loss_enc
+        eff_alpha = alpha_kd * active_frac
+        total = (1.0 - eff_alpha) * loss_ce + eff_alpha * loss_kl + (enc_align_weight * active_frac) * loss_enc
 
     return total, {
         "loss_ce": float(loss_ce.item()),
@@ -488,6 +678,47 @@ def evaluate_loop_whisper(
     }
 
 
+def _run_teacher_kd_subbatch(
+    t_model: WhisperForConditionalGeneration,
+    proj: nn.Module | None,
+    idx_list: list[int],
+    t_feats: torch.Tensor,
+    dec_in: torch.Tensor,
+    labels: torch.Tensor,
+    s_logits: torch.Tensor,
+    s_enc: torch.Tensor | None,
+    student_vocab_size: int,
+    amp_enabled: bool,
+    amp_dtype: torch.dtype,
+    cur_alpha_kd: float,
+    enc_align_weight: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Run frozen teacher forward on a gated subset of the batch and return (kl, enc_align)."""
+    idx_t = torch.tensor(idx_list, dtype=torch.long, device=t_feats.device)
+    sub_dec_in = dec_in.index_select(0, idx_t)
+    sub_t_dec_in = (
+        torch.where(sub_dec_in >= 50358, sub_dec_in + 1, sub_dec_in)
+        if (t_model.config.vocab_size == 51866 and student_vocab_size == 51865)
+        else sub_dec_in
+    )
+    with torch.no_grad():
+        with torch.amp.autocast("cuda", enabled=amp_enabled, dtype=amp_dtype):
+            sub_t_out = t_model(
+                input_features=t_feats.index_select(0, idx_t),
+                decoder_input_ids=sub_t_dec_in,
+                use_cache=False,
+            )
+    return _compute_kl_and_enc_loss(
+        student_logits=s_logits.index_select(0, idx_t),
+        labels=labels.index_select(0, idx_t),
+        teacher_logits=sub_t_out.logits if cur_alpha_kd > 0.0 else None,
+        student_enc=(s_enc.index_select(0, idx_t) if s_enc is not None else None),
+        teacher_enc=sub_t_out.encoder_last_hidden_state,
+        enc_proj=proj,
+        enc_align_weight=enc_align_weight,
+    )
+
+
 def distill_hinglish_model(
     base_model: str = "openai/whisper-small",
     teacher_model: str | None = "hinglish-asr-dataset/whisper-large-v3-hinglish-v2",
@@ -526,6 +757,9 @@ def distill_hinglish_model(
     seed: int = 42,
     train_rows_override: list[dict[str, Any]] | None = None,
     val_rows_override: list[dict[str, Any]] | None = None,
+    en_teacher_model: str | None = None,
+    prompt_cond_prob: float = 0.0,
+    prompt_vocab_pool: Sequence[str] | None = None,
 ) -> Path:
     """Distill a Hinglish Whisper teacher into a <100 MB LoopedWhisper student."""
     torch.manual_seed(seed)
@@ -571,11 +805,12 @@ def distill_hinglish_model(
     teacher: WhisperForConditionalGeneration | None = None
     teacher_fe: Any = None
     enc_proj: nn.Module | None = None
+    t_dtype = (
+        (torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16)
+        if device.type == "cuda"
+        else torch.float32
+    )
     if teacher_model and teacher_model.lower() != "none":
-        if device.type == "cuda":
-            t_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
-        else:
-            t_dtype = torch.float32
         teacher_fe = WhisperFeatureExtractor.from_pretrained(teacher_model)
         teacher = (
             WhisperForConditionalGeneration.from_pretrained(teacher_model, torch_dtype=t_dtype)
@@ -586,6 +821,31 @@ def distill_hinglish_model(
             p.requires_grad_(False)
         if teacher.config.d_model != student.config.d_model:
             enc_proj = nn.Linear(student.config.d_model, teacher.config.d_model, bias=False).to(device)
+
+    en_teacher: WhisperForConditionalGeneration | None = None
+    en_enc_proj: nn.Module | None = None
+    if en_teacher_model and en_teacher_model.lower() != "none":
+        en_teacher_fe = WhisperFeatureExtractor.from_pretrained(en_teacher_model)
+        if teacher_fe is None:
+            teacher_fe = en_teacher_fe
+        elif int(getattr(en_teacher_fe, "feature_size", 0)) != int(getattr(teacher_fe, "feature_size", 0)):
+            raise ValueError(
+                f"en_teacher feature_size={en_teacher_fe.feature_size} != primary teacher feature_size={teacher_fe.feature_size}"
+            )
+        en_teacher = (
+            WhisperForConditionalGeneration.from_pretrained(en_teacher_model, torch_dtype=t_dtype)
+            .to(device)
+            .eval()
+        )
+        for p in en_teacher.parameters():
+            p.requires_grad_(False)
+        if en_teacher.config.d_model != student.config.d_model:
+            en_enc_proj = nn.Linear(student.config.d_model, en_teacher.config.d_model, bias=False).to(device)
+        print(
+            f"[dual_teacher] primary={teacher_model} en_teacher={en_teacher_model} "
+            f"prompt_cond_prob={prompt_cond_prob:.2f} pool={len(prompt_vocab_pool or [])}",
+            flush=True,
+        )
 
     if train_rows_override is not None and val_rows_override is not None:
         train_rows, val_rows = train_rows_override, val_rows_override
@@ -598,6 +858,13 @@ def distill_hinglish_model(
             seed=seed,
         )
 
+    prev_token_id = get_prev_token_id(processor)
+    eff_vocab_pool = (
+        list(prompt_vocab_pool)
+        if prompt_vocab_pool is not None
+        else (build_prompt_vocab_pool(train_rows) if prompt_cond_prob > 0.0 else None)
+    )
+
     augmentor = IndianAudioAugmentor() if augment else None
     train_ds = WhisperDistillDataset(
         train_rows,
@@ -608,6 +875,9 @@ def distill_hinglish_model(
         teacher_feature_extractor=teacher_fe,
         prompt_ids=prompt_ids,
         spec_augment=spec_augment,
+        prompt_cond_prob=prompt_cond_prob,
+        prompt_vocab_pool=eff_vocab_pool,
+        prev_token_id=prev_token_id,
     )
     val_ds = WhisperDistillDataset(
         val_rows,
@@ -638,6 +908,8 @@ def distill_hinglish_model(
     dec_params = [p for n, p in student.named_parameters() if not n.startswith("model.encoder.")]
     if enc_proj is not None:
         dec_params.extend(list(enc_proj.parameters()))
+    if en_enc_proj is not None:
+        dec_params.extend(list(en_enc_proj.parameters()))
     all_params = dec_params + enc_params
 
     optimizer = torch.optim.AdamW(
@@ -682,6 +954,8 @@ def distill_hinglish_model(
         student.train()
         if enc_proj is not None:
             enc_proj.train()
+        if en_enc_proj is not None:
+            en_enc_proj.train()
         optimizer.zero_grad(set_to_none=True)
         epoch_loss = 0.0
         n_batches = 0
@@ -692,10 +966,15 @@ def distill_hinglish_model(
             t_feats = batch["teacher_features"].to(device, non_blocking=(device.type == "cuda"))
             labels = batch["labels"].to(device, non_blocking=(device.type == "cuda"))
             dec_in = batch["decoder_input_ids"].to(device, non_blocking=(device.type == "cuda"))
+            kd_sources = batch.get("kd_sources") or ["primary"] * s_feats.size(0)
+            all_primary = all(src == "primary" for src in kd_sources) and en_teacher is None
 
             t_logits = None
             t_enc = None
-            if teacher is not None and (cur_alpha_kd > 0.0 or enc_align_weight > 0.0):
+            kd_active = (cur_alpha_kd > 0.0 or enc_align_weight > 0.0) and (
+                teacher is not None or en_teacher is not None
+            )
+            if all_primary and teacher is not None and kd_active:
                 t_dec_in = (
                     torch.where(dec_in >= 50358, dec_in + 1, dec_in)
                     if (teacher.config.vocab_size == 51866 and student.config.vocab_size == 51865)
@@ -729,17 +1008,84 @@ def distill_hinglish_model(
                         decoder_input_ids=dec_in,
                         use_cache=False,
                     )
-                loss, loss_parts = compute_whisper_distill_loss(
-                    student_logits=s_out.logits,
-                    labels=labels,
-                    teacher_logits=t_logits,
-                    student_enc=s_out.encoder_last_hidden_state,
-                    teacher_enc=t_enc,
-                    enc_proj=enc_proj,
-                    alpha_kd=cur_alpha_kd,
-                    enc_align_weight=enc_align_weight,
-                    label_smoothing=label_smoothing,
-                )
+
+                if all_primary or not kd_active:
+                    loss, loss_parts = compute_whisper_distill_loss(
+                        student_logits=s_out.logits,
+                        labels=labels,
+                        teacher_logits=t_logits,
+                        student_enc=s_out.encoder_last_hidden_state,
+                        teacher_enc=t_enc,
+                        enc_proj=enc_proj,
+                        alpha_kd=cur_alpha_kd,
+                        enc_align_weight=enc_align_weight,
+                        label_smoothing=label_smoothing,
+                    )
+                else:
+                    vocab_size = s_out.logits.size(-1)
+                    loss_ce = F.cross_entropy(
+                        s_out.logits.float().reshape(-1, vocab_size),
+                        labels.reshape(-1),
+                        ignore_index=-100,
+                        label_smoothing=label_smoothing,
+                    )
+                    primary_idx = [i for i, src in enumerate(kd_sources) if src == "primary"]
+                    en_idx = [i for i, src in enumerate(kd_sources) if src == "english"]
+                    kd_terms: list[tuple[int, torch.Tensor, torch.Tensor]] = []
+                    if primary_idx and teacher is not None:
+                        p_kl, p_enc = _run_teacher_kd_subbatch(
+                            teacher,
+                            enc_proj,
+                            primary_idx,
+                            t_feats,
+                            dec_in,
+                            labels,
+                            s_out.logits,
+                            s_out.encoder_last_hidden_state,
+                            student.config.vocab_size,
+                            amp_enabled,
+                            amp_dtype,
+                            cur_alpha_kd,
+                            enc_align_weight,
+                        )
+                        kd_terms.append((len(primary_idx), p_kl, p_enc))
+                    if en_idx and en_teacher is not None:
+                        e_kl, e_enc = _run_teacher_kd_subbatch(
+                            en_teacher,
+                            en_enc_proj,
+                            en_idx,
+                            t_feats,
+                            dec_in,
+                            labels,
+                            s_out.logits,
+                            s_out.encoder_last_hidden_state,
+                            student.config.vocab_size,
+                            amp_enabled,
+                            amp_dtype,
+                            cur_alpha_kd,
+                            enc_align_weight,
+                        )
+                        kd_terms.append((len(en_idx), e_kl, e_enc))
+
+                    bsz = max(1, s_feats.size(0))
+                    active_n = sum(n for n, _, _ in kd_terms)
+                    loss_kl = torch.zeros((), device=device, dtype=torch.float32)
+                    loss_enc = torch.zeros((), device=device, dtype=torch.float32)
+                    if active_n > 0:
+                        loss_kl = sum((float(n) / float(active_n)) * kl for n, kl, _ in kd_terms)
+                        loss_enc = sum((float(n) / float(active_n)) * el for n, _, el in kd_terms)
+                    kd_frac = float(active_n) / float(bsz)
+                    eff_alpha = cur_alpha_kd * kd_frac
+                    loss = (
+                        (1.0 - eff_alpha) * loss_ce
+                        + eff_alpha * loss_kl
+                        + (enc_align_weight * kd_frac) * loss_enc
+                    )
+                    loss_parts = {
+                        "loss_ce": float(loss_ce.item()),
+                        "loss_kl": float(loss_kl.item()),
+                        "loss_enc": float(loss_enc.item()),
+                    }
                 scaled_loss = loss / float(max(1, grad_accum))
 
             scaler.scale(scaled_loss).backward()
